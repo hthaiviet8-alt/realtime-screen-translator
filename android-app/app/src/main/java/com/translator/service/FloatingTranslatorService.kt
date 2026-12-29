@@ -7,25 +7,41 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.translator.overlay.TranslatedBlock
 import com.translator.overlay.TransparentOverlayView
+import kotlin.math.abs
 
 /**
- * Runs a lightweight draggable floating bubble + transparent no-background overlay
- * using only Overlay + MediaProjection (NO AccessibilityService required).
+ * Full real-time screen capture + on-device ML Kit OCR + offline EN->VI translation
+ * rendered on a transparent no-background overlay (NO AccessibilityService required).
  */
 class FloatingTranslatorService : Service() {
 
@@ -33,7 +49,25 @@ class FloatingTranslatorService : Service() {
     private var bubbleView: View? = null
     private var overlayView: TransparentOverlayView? = null
     private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+
+    private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private var translator: Translator? = null
+    private var translatorReady = false
+
+    private val handler = Handler(Looper.getMainLooper())
     private var isTranslating = false
+    private var isProcessing = false
+    private var lastSignature = 0L
+
+    private val scanRunnable = object : Runnable {
+        override fun run() {
+            if (!isTranslating) return
+            if (!isProcessing) captureAndTranslate()
+            handler.postDelayed(this, 850L)
+        }
+    }
 
     companion object {
         const val ACTION_START = "com.translator.ACTION_START"
@@ -48,6 +82,20 @@ class FloatingTranslatorService : Service() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         createNotificationChannel()
+        initTranslator()
+    }
+
+    private fun initTranslator() {
+        val options = TranslatorOptions.Builder()
+            .setSourceLanguage(TranslateLanguage.ENGLISH)
+            .setTargetLanguage(TranslateLanguage.VIETNAMESE)
+            .build()
+        val client = Translation.getClient(options)
+        translator = client
+        val conditions = DownloadConditions.Builder().build()
+        client.downloadModelIfNeeded(conditions)
+            .addOnSuccessListener { translatorReady = true }
+            .addOnFailureListener { translatorReady = false }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -76,14 +124,152 @@ class FloatingTranslatorService : Service() {
             intent?.getParcelableExtra(EXTRA_RESULT_DATA)
         }
 
-        if (resultCode == Activity.RESULT_OK && resultData != null) {
+        if (resultCode == Activity.RESULT_OK && resultData != null && mediaProjection == null) {
             val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            mediaProjection = mpManager.getMediaProjection(resultCode, resultData)
+            val mp = mpManager.getMediaProjection(resultCode, resultData)
+            mediaProjection = mp
+            setupVirtualDisplay(mp)
         }
 
         ensureOverlayAdded()
         ensureBubbleAdded()
         return START_STICKY
+    }
+
+    private fun setupVirtualDisplay(mp: MediaProjection) {
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(metrics)
+        val width = metrics.widthPixels
+        val height = metrics.heightPixels
+        val density = metrics.densityDpi
+
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        imageReader = reader
+        virtualDisplay = mp.createVirtualDisplay(
+            "ScreenTranslatorDisplay",
+            width,
+            height,
+            density,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface,
+            null,
+            handler
+        )
+    }
+
+    private fun captureAndTranslate() {
+        val reader = imageReader ?: return
+        val image = reader.acquireLatestImage() ?: return
+        isProcessing = true
+
+        try {
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            val rowPadding = rowStride - pixelStride * image.width
+            val bitmap = Bitmap.createBitmap(
+                image.width + rowPadding / pixelStride,
+                image.height,
+                Bitmap.Config.ARGB_8888
+            )
+            bitmap.copyPixelsFromBuffer(buffer)
+            image.close()
+
+            val cropped = if (rowPadding > 0) {
+                Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height).also {
+                    bitmap.recycle()
+                }
+            } else bitmap
+
+            // Lightweight signature check to avoid re-running OCR on identical static frames
+            val sig = computeQuickSignature(cropped)
+            if (sig == lastSignature) {
+                cropped.recycle()
+                isProcessing = false
+                return
+            }
+            lastSignature = sig
+
+            val input = InputImage.fromBitmap(cropped, 0)
+            recognizer.process(input)
+                .addOnSuccessListener { visionText ->
+                    val blocks = visionText.textBlocks.filter { it.text.isNotBlank() && it.boundingBox != null }
+                    if (blocks.isEmpty()) {
+                        overlayView?.clear()
+                        cropped.recycle()
+                        isProcessing = false
+                        return@addOnSuccessListener
+                    }
+
+                    val results = mutableListOf<TranslatedBlock>()
+                    var remaining = blocks.size
+                    val client = translator
+
+                    for (block in blocks) {
+                        val rect = RectF(block.boundingBox!!)
+                        val lum = sampleLuminance(cropped, rect)
+                        val rawText = block.text.replace("\n", " ").trim()
+
+                        if (client != null && translatorReady) {
+                            client.translate(rawText)
+                                .addOnSuccessListener { translated ->
+                                    results.add(TranslatedBlock(translated, rect, lum))
+                                }
+                                .addOnFailureListener {
+                                    results.add(TranslatedBlock(rawText, rect, lum))
+                                }
+                                .addOnCompleteListener {
+                                    remaining--
+                                    if (remaining == 0) {
+                                        overlayView?.updateBlocks(results)
+                                        cropped.recycle()
+                                        isProcessing = false
+                                    }
+                                }
+                        } else {
+                            results.add(TranslatedBlock("Đang tải gói dịch... $rawText", rect, lum))
+                            remaining--
+                            if (remaining == 0) {
+                                overlayView?.updateBlocks(results)
+                                cropped.recycle()
+                                isProcessing = false
+                            }
+                        }
+                    }
+                }
+                .addOnFailureListener {
+                    cropped.recycle()
+                    isProcessing = false
+                }
+        } catch (_: Exception) {
+            try { image.close() } catch (_: Exception) {}
+            isProcessing = false
+        }
+    }
+
+    private fun computeQuickSignature(bmp: Bitmap): Long {
+        var hash = 1125899906842597L
+        val stepX = (bmp.width / 8).coerceAtLeast(1)
+        val stepY = (bmp.height / 8).coerceAtLeast(1)
+        var y = stepY / 2
+        while (y < bmp.height) {
+            var x = stepX / 2
+            while (x < bmp.width) {
+                hash = 31 * hash + bmp.getPixel(x, y)
+                x += stepX
+            }
+            y += stepY
+        }
+        return hash
+    }
+
+    private fun sampleLuminance(bmp: Bitmap, rect: RectF): Int {
+        val x = rect.centerX().toInt().coerceIn(0, bmp.width - 1)
+        val y = rect.centerY().toInt().coerceIn(0, bmp.height - 1)
+        val c = bmp.getPixel(x, y)
+        return ((Color.red(c) * 299 + Color.green(c) * 587 + Color.blue(c) * 114) / 1000)
     }
 
     private fun ensureOverlayAdded() {
@@ -158,7 +344,7 @@ class FloatingTranslatorService : Service() {
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - touchX).toInt()
                     val dy = (event.rawY - touchY).toInt()
-                    if (kotlin.math.abs(dx) > 10 || kotlin.math.abs(dy) > 10) moved = true
+                    if (abs(dx) > 10 || abs(dy) > 10) moved = true
                     params.x = startX + dx
                     params.y = startY + dy
                     windowManager.updateViewLayout(bubble, params)
@@ -182,19 +368,12 @@ class FloatingTranslatorService : Service() {
         if (isTranslating) {
             bubble.text = "Đang"
             bg?.setColor(Color.argb(230, 46, 125, 50))
-            // Visual verification of transparent no-background overlay text
-            overlayView?.updateBlocks(
-                listOf(
-                    TranslatedBlock(
-                        text = "Overlay không nền ✓ (sẵn sàng OCR)",
-                        bounds = RectF(48f, 220f, 960f, 290f),
-                        bgLuminance = 40
-                    )
-                )
-            )
+            lastSignature = 0L
+            handler.post(scanRunnable)
         } else {
             bubble.text = "Dịch"
             bg?.setColor(Color.argb(215, 25, 118, 210))
+            handler.removeCallbacks(scanRunnable)
             overlayView?.clear()
         }
     }
@@ -226,12 +405,20 @@ class FloatingTranslatorService : Service() {
     }
 
     override fun onDestroy() {
+        isTranslating = false
+        handler.removeCallbacks(scanRunnable)
         bubbleView?.let { windowManager.removeView(it) }
         overlayView?.let { windowManager.removeView(it) }
         bubbleView = null
         overlayView = null
+        virtualDisplay?.release()
+        virtualDisplay = null
+        imageReader?.close()
+        imageReader = null
         mediaProjection?.stop()
         mediaProjection = null
+        translator?.close()
+        recognizer.close()
         super.onDestroy()
     }
 
