@@ -160,25 +160,44 @@ class FloatingTranslatorService : Service() {
 
     private fun captureAndTranslate() {
         val reader = imageReader ?: return
-        val image = reader.acquireLatestImage() ?: return
+        val image = try {
+            reader.acquireLatestImage()
+        } catch (_: Exception) {
+            null
+        } ?: return
+
         isProcessing = true
+        val bitmap: Bitmap
+        val imageWidth = image.width
+        val imageHeight = image.height
+        val rowPadding: Int
 
         try {
             val plane = image.planes[0]
             val buffer = plane.buffer
+            buffer.rewind()
             val pixelStride = plane.pixelStride
             val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * image.width
-            val bitmap = Bitmap.createBitmap(
-                image.width + rowPadding / pixelStride,
-                image.height,
+            rowPadding = rowStride - pixelStride * imageWidth
+            bitmap = Bitmap.createBitmap(
+                imageWidth + rowPadding / pixelStride,
+                imageHeight,
                 Bitmap.Config.ARGB_8888
             )
             bitmap.copyPixelsFromBuffer(buffer)
-            image.close()
+        } catch (_: Exception) {
+            isProcessing = false
+            return
+        } finally {
+            try {
+                image.close()
+            } catch (_: Exception) {
+            }
+        }
 
+        try {
             val cropped = if (rowPadding > 0) {
-                Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height).also {
+                Bitmap.createBitmap(bitmap, 0, 0, imageWidth, imageHeight).also {
                     bitmap.recycle()
                 }
             } else bitmap
@@ -363,26 +382,19 @@ class FloatingTranslatorService : Service() {
         bubbleView = bubble
     }
 
-    private val autoHideOverlayRunnable = Runnable {
-        overlayView?.clear()
-    }
-
     private fun toggleTranslation(bubble: TextView) {
         isTranslating = !isTranslating
         val bg = bubble.background as? GradientDrawable
-        handler.removeCallbacks(autoHideOverlayRunnable)
         if (isTranslating) {
             bubble.text = "Đang"
-            bubble.alpha = 0.35f
-            bg?.setColor(Color.argb(110, 46, 125, 50))
+            bubble.alpha = 0.55f
+            bg?.setColor(Color.argb(145, 46, 125, 50))
             lastSignature = 0L
             handler.post(scanRunnable)
-            // If no translation arrives quickly, ensure transient text clears
-            handler.postDelayed(autoHideOverlayRunnable, 2500L)
         } else {
             bubble.text = "Dịch"
-            bubble.alpha = 0.32f
-            bg?.setColor(Color.argb(110, 25, 118, 210))
+            bubble.alpha = 0.48f
+            bg?.setColor(Color.argb(145, 25, 118, 210))
             handler.removeCallbacks(scanRunnable)
             overlayView?.clear()
         }
