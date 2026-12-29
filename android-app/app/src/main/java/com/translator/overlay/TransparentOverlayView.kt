@@ -19,8 +19,8 @@ data class TranslatedBlock(
 
 /**
  * Full-screen transparent overlay view with NO background color.
- * Uses StaticLayout so long translated sentences wrap neatly inside the original text box
- * with a crisp adaptive outline/stroke for readability on any background.
+ * Uses StaticLayout for clean wrapping and bold, readable target-language text
+ * with a thick contrasting outline so every letter pops cleanly over any game UI.
  */
 class TransparentOverlayView(context: Context) : View(context) {
 
@@ -29,7 +29,7 @@ class TransparentOverlayView(context: Context) : View(context) {
     private val strokePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeJoin = Paint.Join.ROUND
-        strokeWidth = 5f
+        strokeCap = Paint.Cap.ROUND
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
     }
 
@@ -52,33 +52,39 @@ class TransparentOverlayView(context: Context) : View(context) {
         super.onDraw(canvas)
         // Intentionally NO canvas background color drawn.
         for (block in blocks) {
-            val boxWidth = block.bounds.width().toInt().coerceAtLeast(160)
-                .coerceAtMost((width - block.bounds.left.toInt()).coerceAtLeast(160))
+            val boxWidth = block.bounds.width().toInt().coerceAtLeast(200)
+                .coerceAtMost((width - block.bounds.left.toInt() - 12).coerceAtLeast(200))
 
-            // Auto-fit font size based on line height / bounding box size
-            val approxLines = (block.text.length / 28f).coerceAtLeast(1f)
-            val estFontSize = ((block.bounds.height() / approxLines) * 0.72f).coerceIn(24f, 44f)
+            // Larger, clearly readable font size tuned for high-DPI phone screens
+            val approxLines = (block.text.length / 26f).coerceAtLeast(1f)
+            val estFontSize = ((block.bounds.height() / approxLines) * 0.85f).coerceIn(34f, 54f)
             strokePaint.textSize = estFontSize
+            strokePaint.strokeWidth = (estFontSize * 0.18f).coerceIn(6f, 10f)
             fillPaint.textSize = estFontSize
 
-            val isLightBg = block.bgLuminance > 128
+            val isLightBg = block.bgLuminance > 135
             fillPaint.color = if (isLightBg) Color.parseColor("#111111") else Color.WHITE
             strokePaint.color = if (isLightBg) Color.WHITE else Color.BLACK
 
             val strokeLayout = StaticLayout.Builder
                 .obtain(block.text, 0, block.text.length, strokePaint, boxWidth)
                 .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(2f, 1.05f)
                 .setIncludePad(false)
                 .build()
 
             val fillLayout = StaticLayout.Builder
                 .obtain(block.text, 0, block.text.length, fillPaint, boxWidth)
                 .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(2f, 1.05f)
                 .setIncludePad(false)
                 .build()
 
+            val drawX = block.bounds.left.coerceIn(12f, (width - boxWidth - 8).coerceAtLeast(12).toFloat())
+            val drawY = block.bounds.top.coerceAtLeast(12f)
+
             canvas.save()
-            canvas.translate(block.bounds.left.coerceAtLeast(8f), block.bounds.top.coerceAtLeast(8f))
+            canvas.translate(drawX, drawY)
             strokeLayout.draw(canvas)
             fillLayout.draw(canvas)
             canvas.restore()

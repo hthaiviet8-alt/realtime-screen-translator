@@ -249,7 +249,12 @@ class FloatingTranslatorService : Service() {
             val input = InputImage.fromBitmap(cropped, 0)
             recognizer.process(input)
                 .addOnSuccessListener { visionText ->
-                    val blocks = visionText.textBlocks.filter { it.text.isNotBlank() && it.boundingBox != null }
+                    // Filter out pure numbers, stats (e.g. 835/1539, +10), and tiny OCR noise
+                    val blocks = visionText.textBlocks.filter { block ->
+                        val t = block.text.replace("\n", " ").trim()
+                        val letterCount = t.count { ch -> ch.isLetter() }
+                        block.boundingBox != null && letterCount >= 3 && t.length >= 3
+                    }
                     if (blocks.isEmpty()) {
                         overlayView?.clear()
                         cropped.recycle()
