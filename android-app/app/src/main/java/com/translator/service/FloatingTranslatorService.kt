@@ -105,14 +105,22 @@ class FloatingTranslatorService : Service() {
         }
 
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            android.widget.Toast.makeText(
+                this,
+                "Lỗi startForeground: ${e.message}",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
         }
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -125,14 +133,35 @@ class FloatingTranslatorService : Service() {
         }
 
         if (resultCode == Activity.RESULT_OK && resultData != null && mediaProjection == null) {
-            val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            val mp = mpManager.getMediaProjection(resultCode, resultData)
-            mediaProjection = mp
-            setupVirtualDisplay(mp)
+            try {
+                val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                val mp = mpManager.getMediaProjection(resultCode, resultData)
+                mediaProjection = mp
+                setupVirtualDisplay(mp)
+            } catch (e: Exception) {
+                android.widget.Toast.makeText(
+                    this,
+                    "Lỗi MediaProjection: ${e.message}",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
         }
 
-        ensureOverlayAdded()
-        ensureBubbleAdded()
+        try {
+            ensureOverlayAdded()
+            ensureBubbleAdded()
+            android.widget.Toast.makeText(
+                this,
+                "Đã bật nút nổi Dịch (cạnh phải màn hình)",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+        } catch (e: Exception) {
+            android.widget.Toast.makeText(
+                this,
+                "Lỗi Overlay: ${e.message}",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+        }
         return START_STICKY
     }
 
