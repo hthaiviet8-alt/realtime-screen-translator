@@ -295,17 +295,18 @@ class FloatingTranslatorService : Service() {
     private fun ensureBubbleAdded() {
         if (bubbleView != null) return
         val density = resources.displayMetrics.density
-        val sizePx = (54 * density).toInt()
+        val sizePx = (44 * density).toInt()
 
         val bubble = TextView(this).apply {
             text = "Dịch"
-            setTextColor(Color.WHITE)
-            textSize = 13f
+            setTextColor(Color.argb(200, 255, 255, 255))
+            textSize = 11f
+            alpha = 0.38f
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.argb(215, 25, 118, 210))
-                setStroke((2 * density).toInt(), Color.WHITE)
+                setColor(Color.argb(120, 25, 118, 210))
+                setStroke((1 * density).toInt(), Color.argb(110, 255, 255, 255))
             }
         }
 
@@ -362,17 +363,26 @@ class FloatingTranslatorService : Service() {
         bubbleView = bubble
     }
 
+    private val autoHideOverlayRunnable = Runnable {
+        overlayView?.clear()
+    }
+
     private fun toggleTranslation(bubble: TextView) {
         isTranslating = !isTranslating
         val bg = bubble.background as? GradientDrawable
+        handler.removeCallbacks(autoHideOverlayRunnable)
         if (isTranslating) {
             bubble.text = "Đang"
-            bg?.setColor(Color.argb(230, 46, 125, 50))
+            bubble.alpha = 0.35f
+            bg?.setColor(Color.argb(110, 46, 125, 50))
             lastSignature = 0L
             handler.post(scanRunnable)
+            // If no translation arrives quickly, ensure transient text clears
+            handler.postDelayed(autoHideOverlayRunnable, 2500L)
         } else {
             bubble.text = "Dịch"
-            bg?.setColor(Color.argb(215, 25, 118, 210))
+            bubble.alpha = 0.32f
+            bg?.setColor(Color.argb(110, 25, 118, 210))
             handler.removeCallbacks(scanRunnable)
             overlayView?.clear()
         }
@@ -383,8 +393,12 @@ class FloatingTranslatorService : Service() {
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "Realtime Translator",
-                NotificationManager.IMPORTANCE_LOW
-            )
+                NotificationManager.IMPORTANCE_MIN
+            ).apply {
+                setShowBadge(false)
+                enableLights(false)
+                enableVibration(false)
+            }
             val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(channel)
         }
