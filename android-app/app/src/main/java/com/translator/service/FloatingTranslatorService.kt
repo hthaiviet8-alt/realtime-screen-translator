@@ -295,18 +295,18 @@ class FloatingTranslatorService : Service() {
     private fun ensureBubbleAdded() {
         if (bubbleView != null) return
         val density = resources.displayMetrics.density
-        val sizePx = (44 * density).toInt()
+        val sizePx = (48 * density).toInt()
 
         val bubble = TextView(this).apply {
             text = "Dịch"
-            setTextColor(Color.argb(200, 255, 255, 255))
+            setTextColor(Color.argb(230, 255, 255, 255))
             textSize = 11f
-            alpha = 0.38f
+            alpha = 0.55f
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.argb(120, 25, 118, 210))
-                setStroke((1 * density).toInt(), Color.argb(110, 255, 255, 255))
+                setColor(Color.argb(150, 25, 118, 210))
+                setStroke((1 * density).toInt(), Color.argb(140, 255, 255, 255))
             }
         }
 
