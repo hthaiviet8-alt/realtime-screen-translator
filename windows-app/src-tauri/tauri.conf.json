@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Realtime Screen Translator",
+  "version": "0.1.0",
+  "identifier": "com.personal.realtimetranslator",
+  "build": {
+    "frontendDist": "../src"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "overlay",
+        "title": "Translator Overlay",
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "shadow": false,
+        "fullscreen": true,
+        "focus": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  }
+}

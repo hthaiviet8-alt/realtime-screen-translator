@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RealtimeScreenTranslatorConfig",
+  "description": "Shared configuration and OCR/translation payload schema for Windows and Android clients.",
+  "type": "object",
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": ["hover_cursor", "region", "fullscreen_scroll"],
+      "default": "hover_cursor"
+    },
+    "target_lang": {
+      "type": "string",
+      "default": "vi"
+    },
+    "source_lang": {
+      "type": "string",
+      "default": "auto"
+    },
+    "engine_mode": {
+      "type": "string",
+      "enum": ["hybrid", "online_only", "offline_only"],
+      "default": "hybrid"
+    },
+    "online_provider": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "enum": ["gemini", "deepl", "openai_compat", "gtx_free"],
+          "default": "gemini"
+        },
+        "endpoint": { "type": "string" },
+        "model": { "type": "string", "default": "gemini-2.5-flash" },
+        "api_key": { "type": "string" },
+        "timeout_ms": { "type": "integer", "default": 1500 }
+      }
+    },
+    "timing": {
+      "type": "object",
+      "properties": {
+        "hover_debounce_ms": { "type": "integer", "default": 120 },
+        "scroll_debounce_ms": { "type": "integer", "default": 180 },
+        "diff_threshold": { "type": "number", "default": 0.03 }
+      }
+    },
+    "overlay": {
+      "type": "object",
+      "properties": {
+        "transparent_background": { "type": "boolean", "default": true },
+        "font_family": { "type": "string", "default": "'Be Vietnam Pro', 'Noto Sans', sans-serif" },
+        "auto_contrast_stroke": { "type": "boolean", "default": true },
+        "stroke_width_px": { "type": "number", "default": 1.5 }
+      }
+    },
+    "glossary": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    }
+  }
+}

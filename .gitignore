@@ -1,0 +1,19 @@
+# Rust / Tauri
+target/
+windows-app/src-tauri/target/
+
+# Node
+node_modules/
+
+# Android / Gradle
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
