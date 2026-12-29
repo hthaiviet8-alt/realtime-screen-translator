@@ -60,6 +60,8 @@ class FloatingTranslatorService : Service() {
     private var isTranslating = false
     private var isProcessing = false
     private var lastSignature = 0L
+    private var lastRenderedSignature = ""
+    private val translationCache = LinkedHashMap<String, String>(256, 0.75f, true)
 
     private val scanRunnable = object : Runnable {
         override fun run() {
@@ -266,14 +268,34 @@ class FloatingTranslatorService : Service() {
             val input = InputImage.fromBitmap(cropped, 0)
             recognizer.process(input)
                 .addOnSuccessListener { visionText ->
-                    // Filter out pure numbers, stats (e.g. 835/1539, +10), and tiny OCR noise
+                    // Filter out numbers, timers (00:18), ratios (50/100), stats, and our own bubble label
                     val blocks = visionText.textBlocks.filter { block ->
                         val t = block.text.replace("\n", " ").trim()
-                        val letterCount = t.count { ch -> ch.isLetter() }
-                        block.boundingBox != null && letterCount >= 3 && t.length >= 3
+                        if (t.equals("Đang", true) || t.equals("Dịch", true)) return@filter false
+                        val letters = t.count { it.isLetter() }
+                        val digits = t.count { it.isDigit() }
+                        val hasTimerOrRatio = t.contains(":") || t.contains("/")
+                        block.boundingBox != null &&
+                            letters >= 4 &&
+                            digits <= letters / 2 &&
+                            !(hasTimerOrRatio && digits >= 2)
                     }
                     if (blocks.isEmpty()) {
-                        overlayView?.clear()
+                        if (lastRenderedSignature.isNotEmpty()) {
+                            lastRenderedSignature = ""
+                            overlayView?.clear()
+                        }
+                        cropped.recycle()
+                        isProcessing = false
+                        return@addOnSuccessListener
+                    }
+
+                    // Build a compact signature of detected blocks; skip redraw if nothing changed
+                    val renderedSig = blocks.joinToString("|") {
+                        val b = it.boundingBox!!
+                        "${it.text.replace("\n", " ").trim().lowercase()}@${b.left / 24},${b.top / 24}"
+                    }
+                    if (renderedSig == lastRenderedSignature) {
                         cropped.recycle()
                         isProcessing = false
                         return@addOnSuccessListener
@@ -283,14 +305,35 @@ class FloatingTranslatorService : Service() {
                     var remaining = blocks.size
                     val client = translator
 
+                    fun finishIfReady() {
+                        if (remaining == 0) {
+                            lastRenderedSignature = renderedSig
+                            overlayView?.updateBlocks(results)
+                            cropped.recycle()
+                            isProcessing = false
+                        }
+                    }
+
                     for (block in blocks) {
                         val rect = RectF(block.boundingBox!!)
                         val lum = sampleLuminance(cropped, rect)
                         val rawText = block.text.replace("\n", " ").trim()
+                        val cacheKey = rawText.lowercase()
+                        val cached = translationCache[cacheKey]
 
-                        if (client != null && translatorReady) {
+                        if (cached != null) {
+                            // Unchanged text block: reuse cached translation instantly (<1 ms)
+                            results.add(TranslatedBlock(cached, rect, lum))
+                            remaining--
+                            finishIfReady()
+                        } else if (client != null && translatorReady) {
                             client.translate(rawText)
                                 .addOnSuccessListener { translated ->
+                                    translationCache[cacheKey] = translated
+                                    if (translationCache.size > 300) {
+                                        val first = translationCache.keys.firstOrNull()
+                                        if (first != null) translationCache.remove(first)
+                                    }
                                     results.add(TranslatedBlock(translated, rect, lum))
                                 }
                                 .addOnFailureListener {
@@ -298,20 +341,12 @@ class FloatingTranslatorService : Service() {
                                 }
                                 .addOnCompleteListener {
                                     remaining--
-                                    if (remaining == 0) {
-                                        overlayView?.updateBlocks(results)
-                                        cropped.recycle()
-                                        isProcessing = false
-                                    }
+                                    finishIfReady()
                                 }
                         } else {
                             results.add(TranslatedBlock("Đang tải gói dịch... $rawText", rect, lum))
                             remaining--
-                            if (remaining == 0) {
-                                overlayView?.updateBlocks(results)
-                                cropped.recycle()
-                                isProcessing = false
-                            }
+                            finishIfReady()
                         }
                     }
                 }
