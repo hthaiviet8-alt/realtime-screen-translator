@@ -64,8 +64,15 @@ class FloatingTranslatorService : Service() {
     private val scanRunnable = object : Runnable {
         override fun run() {
             if (!isTranslating) return
-            if (!isProcessing) captureAndTranslate()
-            handler.postDelayed(this, 850L)
+            if (!isProcessing) {
+                isProcessing = true
+                // Hide our own overlay so OCR NEVER reads & re-translates its own previous text!
+                overlayView?.visibility = View.INVISIBLE
+                handler.postDelayed({
+                    captureAndTranslate()
+                }, 90L)
+            }
+            handler.postDelayed(this, 1500L)
         }
     }
 
@@ -194,14 +201,24 @@ class FloatingTranslatorService : Service() {
     }
 
     private fun captureAndTranslate() {
-        val reader = imageReader ?: return
+        val reader = imageReader ?: run {
+            overlayView?.visibility = View.VISIBLE
+            isProcessing = false
+            return
+        }
         val image = try {
             reader.acquireLatestImage()
         } catch (_: Exception) {
             null
-        } ?: return
+        }
+        // Immediately restore overlay visibility after the clean frame is captured
+        overlayView?.visibility = View.VISIBLE
 
-        isProcessing = true
+        if (image == null) {
+            isProcessing = false
+            return
+        }
+
         val bitmap: Bitmap
         val imageWidth = image.width
         val imageHeight = image.height

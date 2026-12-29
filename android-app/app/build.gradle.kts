@@ -11,8 +11,9 @@ android {
         applicationId = "com.translator"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        val buildNum = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1) + 1
+        versionCode = buildNum
+        versionName = "0.1.$buildNum"
 
         ndk {
             abiFilters += "arm64-v8a"
