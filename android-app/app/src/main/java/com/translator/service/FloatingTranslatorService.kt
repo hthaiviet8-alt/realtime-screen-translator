@@ -166,6 +166,12 @@ class FloatingTranslatorService : Service() {
     }
 
     private fun setupVirtualDisplay(mp: MediaProjection) {
+        mp.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                stopSelf()
+            }
+        }, handler)
+
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
         windowManager.defaultDisplay.getRealMetrics(metrics)
