@@ -49,6 +49,8 @@ import com.translator.frame.FrameOutcome
 import com.translator.frame.ImageReaderFrameSource
 import com.translator.frame.ResizeCheckResult
 import com.translator.frame.RotationResizeGuard
+import com.translator.ocr.BlockOverlapResolver
+import com.translator.ocr.OcrBlock
 import com.translator.overlay.TranslatedBlock
 import com.translator.overlay.TransparentOverlayView
 import com.translator.spike.SpikeG10Probe
@@ -99,6 +101,9 @@ class FloatingTranslatorService : Service() {
 
     private val borderSampler = BorderSampler(
         logger = { event, details -> Log.d(TAG_BORDER, "$event $details") }
+    )
+    private val overlapResolver = BlockOverlapResolver(
+        logger = { event, details -> Log.d(TAG_OVERLAP, "$event $details") }
     )
     private val rotationGuard = RotationResizeGuard()
     private var resizeVerifyGeneration = 0L
@@ -209,6 +214,7 @@ class FloatingTranslatorService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val TAG_FRAME = "FrameCoordinator"
         private const val TAG_BORDER = "BorderSampler"
+        private const val TAG_OVERLAP = "BlockOverlap"
         private const val TAG_ROTATION = "RotationGuard"
         private const val CLEAN_FRAME_TIMEOUT_MS = 350L
         private const val BORDER_POLL_INTERVAL_MS = 500L
@@ -468,19 +474,39 @@ class FloatingTranslatorService : Service() {
                     }
 
                     // Filter out numbers, timers (00:18), ratios (50/100), stats, and bubble region
-                    val blocks = visionText.textBlocks.filter { block ->
-                        val box = block.boundingBox ?: return@filter false
+                    val filteredOcrBlocks = visionText.textBlocks.mapNotNull { block ->
+                        val box = block.boundingBox ?: return@mapNotNull null
                         if (bubbleRect != null && RectF.intersects(bubbleRect, RectF(box))) {
-                            return@filter false
+                            return@mapNotNull null
                         }
                         val t = block.text.replace("\n", " ").trim()
                         val letters = t.count { it.isLetter() }
                         val digits = t.count { it.isDigit() }
                         val hasTimerOrRatio = t.contains(":") || t.contains("/")
-                        letters >= 4 &&
+                        val valid = letters >= 4 &&
                             digits <= letters / 2 &&
                             !(hasTimerOrRatio && digits >= 2)
+                        if (!valid) return@mapNotNull null
+
+                        val avgConfidence = if (block.lines.isNotEmpty()) {
+                            block.lines.map { it.confidence }.average().toFloat()
+                        } else {
+                            0f
+                        }
+                        val isVertical = block.lines.size == 1 && box.height() > box.width() * 1.5f
+                        OcrBlock(
+                            text = t,
+                            bounds = BoxBounds(box.left, box.top, box.right, box.bottom),
+                            confidence = avgConfidence,
+                            isVertical = isVertical
+                        )
                     }
+                    val overlapResult = overlapResolver.resolve(
+                        filteredOcrBlocks,
+                        screenWidth = cropped.width,
+                        screenHeight = cropped.height
+                    )
+                    val blocks = overlapResult.blocks
                     if (blocks.isEmpty()) {
                         lastRenderedSignature = ""
                         overlayView?.clear()
@@ -491,8 +517,8 @@ class FloatingTranslatorService : Service() {
 
                     // Build a compact signature of detected blocks; skip redraw if nothing changed
                     val renderedSig = blocks.joinToString("|") {
-                        val b = it.boundingBox!!
-                        "${it.text.replace("\n", " ").trim().lowercase()}@${b.left / 24},${b.top / 24}"
+                        val b = it.bounds
+                        "${it.text.lowercase()}@${b.left / 24},${b.top / 24}"
                     }
                     if (renderedSig == lastRenderedSignature) {
                         cropped.recycle()
@@ -520,9 +546,13 @@ class FloatingTranslatorService : Service() {
                     }
 
                     for ((index, block) in blocks.withIndex()) {
-                        val box = block.boundingBox!!
-                        val rect = RectF(box)
-                        val boxBounds = BoxBounds(box.left, box.top, box.right, box.bottom)
+                        val boxBounds = block.bounds
+                        val rect = RectF(
+                            boxBounds.left.toFloat(),
+                            boxBounds.top.toFloat(),
+                            boxBounds.right.toFloat(),
+                            boxBounds.bottom.toFloat()
+                        )
                         val baseline = try {
                             borderSampler.sample(cropped.width, cropped.height, boxBounds) { x, y ->
                                 val c = cropped.getPixel(x, y)
@@ -534,7 +564,7 @@ class FloatingTranslatorService : Service() {
                         }
                         val blockId = "b${gen}_$index"
                         val lum = sampleLuminance(cropped, rect)
-                        val rawText = block.text.replace("\n", " ").trim()
+                        val rawText = block.text
                         val cacheKey = "en|vi|mlkit|${rawText.lowercase()}"
                         val cached = translationCache[cacheKey]
 
