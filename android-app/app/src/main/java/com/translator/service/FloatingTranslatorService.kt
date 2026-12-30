@@ -86,6 +86,7 @@ class FloatingTranslatorService : Service() {
     private var bubbleView: View? = null
     private var overlayView: TransparentOverlayView? = null
     private var mediaProjection: MediaProjection? = null
+    private var mediaProjectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var frameCoordinator: FrameCoordinator? = null
@@ -349,7 +350,7 @@ class FloatingTranslatorService : Service() {
 
         if (resultCode == Activity.RESULT_OK && resultData != null && mediaProjection == null) {
             try {
-                val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                val mpManager = applicationContext.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 val mp = mpManager.getMediaProjection(resultCode, resultData)
                 mediaProjection = mp
                 setupVirtualDisplay(mp)
@@ -381,7 +382,7 @@ class FloatingTranslatorService : Service() {
     }
 
     private fun setupVirtualDisplay(mp: MediaProjection) {
-        mp.registerCallback(object : MediaProjection.Callback() {
+        val cb = object : MediaProjection.Callback() {
             override fun onStop() {
                 Log.d(TAG_BORDER, "monitor_stop reason=MediaProjection.onStop")
                 stopBorderMonitor()
@@ -394,7 +395,9 @@ class FloatingTranslatorService : Service() {
                 ).show()
                 stopSelf()
             }
-        }, handler)
+        }
+        mediaProjectionCallback = cb
+        mp.registerCallback(cb, handler)
 
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
@@ -1400,6 +1403,13 @@ class FloatingTranslatorService : Service() {
         virtualDisplay = null
         imageReader?.close()
         imageReader = null
+        mediaProjectionCallback?.let { cb ->
+            try {
+                mediaProjection?.unregisterCallback(cb)
+            } catch (_: Throwable) {
+            }
+        }
+        mediaProjectionCallback = null
         mediaProjection?.stop()
         mediaProjection = null
         translator?.close()
