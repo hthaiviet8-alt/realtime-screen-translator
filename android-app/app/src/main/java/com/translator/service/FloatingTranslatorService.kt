@@ -1405,10 +1405,23 @@ class FloatingTranslatorService : Service() {
     }
 
     private fun sampleLuminance(bmp: Bitmap, rect: RectF): Int {
-        val x = rect.centerX().toInt().coerceIn(0, bmp.width - 1)
-        val y = rect.centerY().toInt().coerceIn(0, bmp.height - 1)
-        val c = bmp.getPixel(x, y)
-        return ((Color.red(c) * 299 + Color.green(c) * 587 + Color.blue(c) * 114) / 1000)
+        val maxX = (bmp.width - 1).coerceAtLeast(0)
+        val maxY = (bmp.height - 1).coerceAtLeast(0)
+        val insetX = (rect.width() * 0.2f).coerceAtLeast(1f)
+        val insetY = (rect.height() * 0.2f).coerceAtLeast(1f)
+        val points = arrayOf(
+            rect.centerX() to rect.centerY(),
+            (rect.left + insetX) to (rect.top + insetY),
+            (rect.right - insetX) to (rect.top + insetY),
+            (rect.left + insetX) to (rect.bottom - insetY),
+            (rect.right - insetX) to (rect.bottom - insetY)
+        )
+        var sum = 0
+        for ((px, py) in points) {
+            val c = bmp.getPixel(px.toInt().coerceIn(0, maxX), py.toInt().coerceIn(0, maxY))
+            sum += (Color.red(c) * 299 + Color.green(c) * 587 + Color.blue(c) * 114) / 1000
+        }
+        return sum / points.size
     }
 
     private fun ensureOverlayAdded() {

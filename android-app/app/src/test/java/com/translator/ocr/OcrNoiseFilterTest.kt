@@ -14,19 +14,26 @@ class OcrNoiseFilterTest {
     @Test
     fun filtersPureNumbersAndTimersAndRatios() {
         assertEquals(OcrFilterReason.TOO_FEW_LETTERS, filter.evaluate("12345", defaultBox))
-        assertEquals(OcrFilterReason.TOO_FEW_LETTERS, filter.evaluate("00:18", defaultBox))
-        assertEquals(OcrFilterReason.TOO_FEW_LETTERS, filter.evaluate("50/100", defaultBox))
+        assertEquals(OcrFilterReason.TIMER_OR_RATIO, filter.evaluate("00:18", defaultBox))
+        assertEquals(OcrFilterReason.TIMER_OR_RATIO, filter.evaluate("50/100", defaultBox))
         assertEquals(OcrFilterReason.TOO_MANY_DIGITS, filter.evaluate("Time 12:34", defaultBox))
         assertEquals(OcrFilterReason.TIMER_OR_RATIO, filter.evaluate("Time left 12:34", defaultBox))
         assertEquals(OcrFilterReason.TIMER_OR_RATIO, filter.evaluate("Ammo left 24/30", defaultBox))
         assertEquals(OcrFilterReason.TOO_MANY_DIGITS, filter.evaluate("Level 9999", defaultBox))
+        // P6: Normal prose containing ':' or '/' and 2 digits must NOT be dropped.
+        assertEquals(
+            OcrFilterReason.KEPT,
+            filter.evaluate("Note: bring 12 apples and 34 oranges for the trip.", defaultBox)
+        )
     }
 
     @Test
     fun filtersVeryShortTokensAndKeepsDialogueAndShortUiButtons() {
-        assertFalse(filter.shouldKeep("OK", defaultBox))
+        assertTrue(filter.shouldKeep("OK", defaultBox))
+        assertTrue(filter.shouldKeep("YES", defaultBox))
+        assertTrue(filter.shouldKeep("NO", defaultBox))
+        assertTrue(filter.shouldKeep("Go!", defaultBox))
         assertFalse(filter.shouldKeep("HP", defaultBox))
-        assertFalse(filter.shouldKeep("Go!", defaultBox))
 
         assertTrue(filter.shouldKeep("Cancel", defaultBox))
         assertTrue(filter.shouldKeep("Resume", defaultBox))

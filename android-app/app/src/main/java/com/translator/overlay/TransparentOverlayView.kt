@@ -75,12 +75,25 @@ class TransparentOverlayView(context: Context) : View(context) {
             val boxWidth = block.bounds.width().toInt().coerceAtLeast(200)
                 .coerceAtMost((width - block.bounds.left.toInt() - 12).coerceAtLeast(200))
 
-            // Larger, clearly readable font size tuned for high-DPI phone screens
-            val approxLines = (block.text.length / 26f).coerceAtLeast(1f)
-            val estFontSize = ((block.bounds.height() / approxLines) * 0.85f).coerceIn(34f, 54f)
-            strokePaint.textSize = estFontSize
-            strokePaint.strokeWidth = (estFontSize * 0.18f).coerceIn(6f, 10f)
-            fillPaint.textSize = estFontSize
+            // P6: Fit text size against actual block bounds using real StaticLayout measurement.
+            val targetHeight = block.bounds.height().coerceAtLeast(32f)
+            var fontSize = targetHeight.coerceIn(24f, 54f)
+            var fillLayout: StaticLayout
+            while (true) {
+                fillPaint.textSize = fontSize
+                fillLayout = StaticLayout.Builder
+                    .obtain(block.text, 0, block.text.length, fillPaint, boxWidth)
+                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                    .setLineSpacing(2f, 1.05f)
+                    .setIncludePad(false)
+                    .build()
+                if (fillLayout.height <= targetHeight * 1.15f || fontSize <= 24f) {
+                    break
+                }
+                fontSize = (fontSize - 3f).coerceAtLeast(24f)
+            }
+            strokePaint.textSize = fontSize
+            strokePaint.strokeWidth = (fontSize * 0.18f).coerceIn(5f, 10f)
 
             val isLightBg = block.bgLuminance > 135
             val alpha = if (block.isFallback) 180 else 255
@@ -91,13 +104,6 @@ class TransparentOverlayView(context: Context) : View(context) {
 
             val strokeLayout = StaticLayout.Builder
                 .obtain(block.text, 0, block.text.length, strokePaint, boxWidth)
-                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                .setLineSpacing(2f, 1.05f)
-                .setIncludePad(false)
-                .build()
-
-            val fillLayout = StaticLayout.Builder
-                .obtain(block.text, 0, block.text.length, fillPaint, boxWidth)
                 .setAlignment(Layout.Alignment.ALIGN_NORMAL)
                 .setLineSpacing(2f, 1.05f)
                 .setIncludePad(false)
