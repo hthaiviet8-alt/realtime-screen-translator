@@ -63,19 +63,14 @@ class FloatingTranslatorService : Service() {
     private var lastRenderedSignature = ""
     private val translationCache = LinkedHashMap<String, String>(256, 0.75f, true)
 
-    private val scanRunnable = object : Runnable {
-        override fun run() {
-            if (!isTranslating) return
-            if (!isProcessing) {
-                isProcessing = true
-                // Hide our own overlay so OCR NEVER reads & re-translates its own previous text!
-                overlayView?.visibility = View.INVISIBLE
-                handler.postDelayed({
-                    captureAndTranslate()
-                }, 90L)
-            }
-            handler.postDelayed(this, 1500L)
-        }
+    private fun triggerSingleScan() {
+        if (isProcessing) return
+        isProcessing = true
+        // Hide overlay briefly so OCR reads a clean game frame with zero self-translation
+        overlayView?.visibility = View.INVISIBLE
+        handler.postDelayed({
+            captureAndTranslate()
+        }, 90L)
     }
 
     companion object {
@@ -482,12 +477,12 @@ class FloatingTranslatorService : Service() {
             bubble.alpha = 0.55f
             bg?.setColor(Color.argb(145, 46, 125, 50))
             lastSignature = 0L
-            handler.post(scanRunnable)
+            lastRenderedSignature = ""
+            triggerSingleScan()
         } else {
             bubble.text = "Dịch"
             bubble.alpha = 0.48f
             bg?.setColor(Color.argb(145, 25, 118, 210))
-            handler.removeCallbacks(scanRunnable)
             overlayView?.clear()
         }
     }
@@ -524,7 +519,7 @@ class FloatingTranslatorService : Service() {
 
     override fun onDestroy() {
         isTranslating = false
-        handler.removeCallbacks(scanRunnable)
+        handler.removeCallbacksAndMessages(null)
         bubbleView?.let { windowManager.removeView(it) }
         overlayView?.let { windowManager.removeView(it) }
         bubbleView = null
