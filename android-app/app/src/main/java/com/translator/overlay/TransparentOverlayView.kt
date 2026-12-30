@@ -48,6 +48,8 @@ class TransparentOverlayView(context: Context) : View(context) {
         postInvalidate()
     }
 
+    fun hasBlocks(): Boolean = blocks.isNotEmpty()
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         // Intentionally NO canvas background color drawn.

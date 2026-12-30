@@ -16,7 +16,7 @@ flowchart TB
     end
 
     subgraph LOGIC["2. LOGIC NGHIỆP VỤ"]
-        L1["FloatingTranslatorService.kt<br/>MediaProjection, ImageReader, ẩn overlay 90ms,<br/>lọc số/timer, diff signature, triggerSingleScan()"]
+        L1["FloatingTranslatorService.kt<br/>MediaProjection, ImageReader, auto-poll diff 32×48,<br/>timestamp-verified clean capture, lọc số/timer, offset cutout"]
         L2["HybridTranslator.kt<br/>Điều phối cache, Online API & Offline fallback"]
         L3["ScrollTrackingService.kt (tuỳ chọn cũ)<br/>Phát hiện cuộn màn hình + debounce"]
         WL1["capture.rs (Windows)<br/>Frame diff & đo độ sáng nền (luminance)"]
@@ -104,7 +104,7 @@ realtime-screen-translator/
 | Thành phần | Tệp | Chức năng |
 | :--- | :--- | :--- |
 | Màn hình chính (Android) | [`MainActivity.kt`](file:///home/antigravity/realtime-screen-translator/android-app/app/src/main/java/com/translator/MainActivity.kt) | 3 nút: Cấp quyền Overlay, Bắt đầu (nút nổi), Dừng dịch + hiển thị trạng thái quyền |
-| Nút nổi (Floating Bubble) | [`FloatingTranslatorService.kt`](file:///home/antigravity/realtime-screen-translator/android-app/app/src/main/java/com/translator/service/FloatingTranslatorService.kt) | Nút tròn mờ `48dp` (`alpha 0.48–0.55`), kéo thả tự do. Chạm **`Dịch`** quét 1 lần; chạm **`Đang`** xóa overlay |
+| Nút nổi (Floating Bubble) | [`FloatingTranslatorService.kt`](file:///home/antigravity/realtime-screen-translator/android-app/app/src/main/java/com/translator/service/FloatingTranslatorService.kt) | Nút tròn mờ `48dp` (`alpha 0.48–0.55`), kéo thả tự do. Chạm **`Dịch`** bật chế độ tự dịch liên tục; chạm **`Đang`** dừng và xóa overlay |
 | Lớp phủ bản dịch (Android) | [`TransparentOverlayView.kt`](file:///home/antigravity/realtime-screen-translator/android-app/app/src/main/java/com/translator/overlay/TransparentOverlayView.kt) | Overlay **không màu nền**, dùng `StaticLayout` tự xuống dòng, cỡ chữ `34–54px`, viền tương phản tự động theo độ sáng nền |
 | Lớp phủ bản dịch (Windows) | [`index.html`](file:///home/antigravity/realtime-screen-translator/windows-app/src/index.html), [`style.css`](file:///home/antigravity/realtime-screen-translator/windows-app/src/style.css), [`overlay.js`](file:///home/antigravity/realtime-screen-translator/windows-app/src/overlay.js) | Cửa sổ trong suốt không viền (`WS_EX_TRANSPARENT`), render bằng `renderTranslations(blocks)` |
 
@@ -113,10 +113,12 @@ realtime-screen-translator/
 ## 4. Tầng logic nghiệp vụ
 
 - **Android — `FloatingTranslatorService.kt`:**
-  - `triggerSingleScan()`: Ẩn `overlayView` trong `90 ms` để tránh OCR đọc lại bản dịch cũ (vòng lặp tự dịch chồng), sau đó gọi `captureAndTranslate()`.
+  - `pollRunnable` + `checkScreenChangeAndScan()`: Mỗi `550 ms` đọc nhanh lưới RGB `32×48` trực tiếp từ `ByteBuffer` (không cấp phát `Bitmap`, loại trừ vùng nút nổi) và so sánh với `dirtyBaseline` để chỉ quét OCR khi vùng chữ/hộp thoại hoặc cảnh màn hình thay đổi thật sự — giảm nhấp nháy khi đứng yên đọc.
+  - `triggerCleanScan()` + `waitForCleanFrame()`: Giữ bản dịch cũ khi ẩn overlay tạm trong vài frame (`postOnAnimation`), kiểm tra `image.timestamp` để tránh đọc frame cũ chứa overlay (ngăn vòng lặp tự dịch chồng).
   - `setupVirtualDisplay()`: Đăng ký `MediaProjection.Callback` (bắt buộc trên Android 14+) trước khi tạo `VirtualDisplay` và `ImageReader`.
-  - **Lọc rác OCR:** Bỏ qua chữ trên nút nổi (`"Dịch"`, `"Đang"`), bỏ qua bộ đếm/tỉ lệ (`:`/`/` kèm số như `00:18`, `50/100`), bỏ qua khối có quá nhiều chữ số (`digits > letters / 2`) hoặc ít hơn 4 chữ cái.
-  - **Tránh vẽ lại thừa:** So sánh `lastRenderedSignature` — nếu chữ và vị trí không đổi thì không vẽ lại overlay.
+  - **Căn chỉnh tọa độ & cutout:** Dùng `FLAG_LAYOUT_NO_LIMITS`, `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS` / `SHORT_EDGES` và trừ `overlayView.getLocationOnScreen()` để khớp pixel giữa `MediaProjection` và overlay.
+  - **Lọc rác OCR:** Bỏ qua vùng tọa độ nút nổi, bỏ qua bộ đếm/tỉ lệ (`:`/`/` kèm số như `00:18`, `50/100`), bỏ qua khối có quá nhiều chữ số (`digits > letters / 2`) hoặc ít hơn 4 chữ cái, và không vẽ lại khối có bản dịch trùng nguyên văn.
+  - **Tránh vẽ lại thừa:** So sánh `lastRenderedSignature` — nếu chữ và vị trí không đổi thì không vẽ lại overlay; tự quét lại khi gói ML Kit tải xong.
   - `sampleLuminance()`: Tính độ sáng nền tại tâm bounding box để chọn màu chữ trắng/đen và viền tương phản.
 - **Android — `HybridTranslator.kt`:** Điều phối cache LRU → Online API → fallback Offline ML Kit.
 - **Windows — `capture.rs` & `translator.rs`:** Tính `frame_diff_ratio()` để bỏ qua frame tĩnh, `average_luminance()` cho tương phản, `whatlang::detect_lang()` để nhận diện ngôn ngữ `<1 ms`.
