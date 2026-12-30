@@ -59,18 +59,31 @@ class FloatingTranslatorService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var isTranslating = false
     private var isProcessing = false
+    private var scanGeneration = 0L
     private var lastSignature = 0L
     private var lastRenderedSignature = ""
     private val translationCache = LinkedHashMap<String, String>(256, 0.75f, true)
 
     private fun triggerSingleScan() {
-        if (isProcessing) return
+        val gen = ++scanGeneration
         isProcessing = true
-        // Hide overlay briefly so OCR reads a clean game frame with zero self-translation
-        overlayView?.visibility = View.INVISIBLE
-        handler.postDelayed({
-            captureAndTranslate()
-        }, 90L)
+        lastSignature = 0L
+        lastRenderedSignature = ""
+        val overlay = overlayView
+        overlay?.clear()
+        if (overlay != null) {
+            overlay.visibility = View.INVISIBLE
+            // Wait 2 compositor frames instead of a hardcoded 90ms delay
+            overlay.postOnAnimation {
+                overlay.postOnAnimation {
+                    if (gen == scanGeneration) {
+                        captureAndTranslate(gen)
+                    }
+                }
+            }
+        } else {
+            captureAndTranslate(gen)
+        }
     }
 
     companion object {
@@ -197,10 +210,10 @@ class FloatingTranslatorService : Service() {
         )
     }
 
-    private fun captureAndTranslate() {
+    private fun captureAndTranslate(gen: Long) {
         val reader = imageReader ?: run {
             overlayView?.visibility = View.VISIBLE
-            isProcessing = false
+            if (gen == scanGeneration) isProcessing = false
             return
         }
         val image = try {
@@ -263,23 +276,40 @@ class FloatingTranslatorService : Service() {
             val input = InputImage.fromBitmap(cropped, 0)
             recognizer.process(input)
                 .addOnSuccessListener { visionText ->
-                    // Filter out numbers, timers (00:18), ratios (50/100), stats, and our own bubble label
+                    if (gen != scanGeneration) {
+                        cropped.recycle()
+                        return@addOnSuccessListener
+                    }
+
+                    // Exclude floating bubble by screen coordinates instead of matching its label text
+                    val bubbleRect = bubbleView?.let { bv ->
+                        val loc = IntArray(2)
+                        bv.getLocationOnScreen(loc)
+                        RectF(
+                            loc[0].toFloat(),
+                            loc[1].toFloat(),
+                            (loc[0] + bv.width).toFloat(),
+                            (loc[1] + bv.height).toFloat()
+                        )
+                    }
+
+                    // Filter out numbers, timers (00:18), ratios (50/100), stats, and bubble region
                     val blocks = visionText.textBlocks.filter { block ->
+                        val box = block.boundingBox ?: return@filter false
+                        if (bubbleRect != null && RectF.intersects(bubbleRect, RectF(box))) {
+                            return@filter false
+                        }
                         val t = block.text.replace("\n", " ").trim()
-                        if (t.equals("Đang", true) || t.equals("Dịch", true)) return@filter false
                         val letters = t.count { it.isLetter() }
                         val digits = t.count { it.isDigit() }
                         val hasTimerOrRatio = t.contains(":") || t.contains("/")
-                        block.boundingBox != null &&
-                            letters >= 4 &&
+                        letters >= 4 &&
                             digits <= letters / 2 &&
                             !(hasTimerOrRatio && digits >= 2)
                     }
                     if (blocks.isEmpty()) {
-                        if (lastRenderedSignature.isNotEmpty()) {
-                            lastRenderedSignature = ""
-                            overlayView?.clear()
-                        }
+                        lastRenderedSignature = ""
+                        overlayView?.clear()
                         cropped.recycle()
                         isProcessing = false
                         return@addOnSuccessListener
@@ -302,10 +332,12 @@ class FloatingTranslatorService : Service() {
 
                     fun finishIfReady() {
                         if (remaining == 0) {
-                            lastRenderedSignature = renderedSig
-                            overlayView?.updateBlocks(results)
+                            if (gen == scanGeneration) {
+                                lastRenderedSignature = renderedSig
+                                overlayView?.updateBlocks(results)
+                                isProcessing = false
+                            }
                             cropped.recycle()
-                            isProcessing = false
                         }
                     }
 
@@ -313,11 +345,10 @@ class FloatingTranslatorService : Service() {
                         val rect = RectF(block.boundingBox!!)
                         val lum = sampleLuminance(cropped, rect)
                         val rawText = block.text.replace("\n", " ").trim()
-                        val cacheKey = rawText.lowercase()
+                        val cacheKey = "en|vi|mlkit|${rawText.lowercase()}"
                         val cached = translationCache[cacheKey]
 
                         if (cached != null) {
-                            // Unchanged text block: reuse cached translation instantly (<1 ms)
                             results.add(TranslatedBlock(cached, rect, lum))
                             remaining--
                             finishIfReady()
@@ -347,7 +378,7 @@ class FloatingTranslatorService : Service() {
                 }
                 .addOnFailureListener {
                     cropped.recycle()
-                    isProcessing = false
+                    if (gen == scanGeneration) isProcessing = false
                 }
         } catch (_: Exception) {
             try { image.close() } catch (_: Exception) {}
@@ -480,6 +511,10 @@ class FloatingTranslatorService : Service() {
             lastRenderedSignature = ""
             triggerSingleScan()
         } else {
+            // Invalidate any in-flight OCR/translation callback immediately
+            scanGeneration++
+            isProcessing = false
+            lastRenderedSignature = ""
             bubble.text = "Dịch"
             bubble.alpha = 0.48f
             bg?.setColor(Color.argb(145, 25, 118, 210))
