@@ -92,8 +92,11 @@ class FloatingTranslatorService : Service() {
     private var frameCoordinator: FrameCoordinator? = null
     private val captureExecutor = Executors.newSingleThreadExecutor()
 
-    // Single clock source for clean-frame gate (verify against vivo SpikeG10 logs in G1.0)
-    private val gateClockNanos: () -> Long = { SystemClock.elapsedRealtimeNanos() }
+    // Auto-detected clock domain matching Image.getTimestamp() (elapsedRealtimeNanos vs nanoTime)
+    @Volatile
+    private var useNanoTimeClock: Boolean? = null
+    private fun gateClockNowNanos(): Long =
+        if (useNanoTimeClock == true) System.nanoTime() else SystemClock.elapsedRealtimeNanos()
 
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private var translator: Translator? = null
@@ -105,6 +108,12 @@ class FloatingTranslatorService : Service() {
     private var activeGeneration = 0L
     private var lastSignature = 0L
     private var lastRenderedSignature = ""
+    private var lastStatusMessage: String? = null
+    private val resetBubbleLabelRunnable = Runnable {
+        if (stateMachine.state == OverlayState.IDLE) {
+            renderBubbleState(OverlayState.IDLE)
+        }
+    }
     private val translationCache = LinkedHashMap<String, String>(256, 0.75f, true)
 
     private data class ActiveOverlayBlock(
@@ -196,7 +205,32 @@ class FloatingTranslatorService : Service() {
         ).show()
     }
 
+    private fun reportStatus(shortLabel: String, detail: String, isError: Boolean = false) {
+        lastStatusMessage = detail
+        if (isError) {
+            observability.logError("scan_status", detail.replace(' ', '_'))
+        } else {
+            Log.i(TAG_FRAME, "status=$shortLabel | $detail")
+        }
+        try {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.notify(NOTIFICATION_ID, buildNotification())
+        } catch (_: Throwable) {
+        }
+        try {
+            android.widget.Toast.makeText(this, detail, android.widget.Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+        }
+        if (stateMachine.state == OverlayState.IDLE) {
+            val tv = bubbleView as? TextView ?: return
+            handler.removeCallbacks(resetBubbleLabelRunnable)
+            tv.text = shortLabel
+            handler.postDelayed(resetBubbleLabelRunnable, 2200L)
+        }
+    }
+
     private fun renderBubbleState(state: OverlayState) {
+        handler.removeCallbacks(resetBubbleLabelRunnable)
         val tv = bubbleView as? TextView ?: return
         val bg = tv.background as? GradientDrawable
         when (state) {
@@ -235,14 +269,15 @@ class FloatingTranslatorService : Service() {
             overlay.postOnAnimation {
                 overlay.postOnAnimation {
                     if (gen == activeGeneration) {
-                        captureAndTranslate(gen, gateClockNanos(), trace)
+                        captureAndTranslate(gen, gateClockNowNanos(), trace)
                     } else {
                         trace.finish(ScanResult.CANCELLED.name, reason = "stale_before_capture")
+                        reportStatus("Hủy", "Bị hủy trước khi chụp", isError = false)
                     }
                 }
             }
         } else {
-            captureAndTranslate(gen, gateClockNanos(), trace)
+            captureAndTranslate(gen, gateClockNowNanos(), trace)
         }
     }
 
@@ -413,7 +448,19 @@ class FloatingTranslatorService : Service() {
         frameCoordinator = FrameCoordinator(
             source = ImageReaderFrameSource(
                 imageReader = reader,
-                onImageAcquired = { img -> SpikeG10Probe.logFrame(img, windowManager) }
+                onImageAcquired = { img ->
+                    if (useNanoTimeClock == null) {
+                        val ts = img.timestamp
+                        val dNano = abs(System.nanoTime() - ts)
+                        val dElapsed = abs(SystemClock.elapsedRealtimeNanos() - ts)
+                        useNanoTimeClock = dNano < dElapsed
+                        Log.i(
+                            SpikeG10Probe.TAG,
+                            "CLOCK_SELECTED useNanoTime=$useNanoTimeClock dNanoMs=${dNano / 1_000_000} dElapsedMs=${dElapsed / 1_000_000}"
+                        )
+                    }
+                    SpikeG10Probe.logFrame(img, windowManager)
+                }
             ),
             logger = { event, details -> Log.d(TAG_FRAME, "$event $details") }
         )
@@ -434,11 +481,7 @@ class FloatingTranslatorService : Service() {
             overlayView?.visibility = View.VISIBLE
             trace.finish(ScanResult.FAILED.name, reason = "frame_coordinator_null", isError = true)
             finishScan(gen, ScanResult.FAILED)
-            android.widget.Toast.makeText(
-                this,
-                "Chưa có quyền chụp màn hình — hãy mở lại app và cấp quyền",
-                android.widget.Toast.LENGTH_SHORT
-            ).show()
+            reportStatus("NoMP", "Chưa có quyền chụp màn hình — mở lại app và cấp quyền", isError = true)
             return
         }
 
@@ -458,24 +501,16 @@ class FloatingTranslatorService : Service() {
 
         trace.markCaptureStarted()
         captureExecutor.execute {
-            var frameResult = coordinator.pollCleanFrame(
+            val frameResult = coordinator.pollCleanFrame(
                 minTimestampNanos = minTimestampNanos,
                 timeoutMs = CLEAN_FRAME_TIMEOUT_MS,
                 isCancelled = { gen != activeGeneration },
+                allowStaleFallbackOnTimeout = true,
+                onDiscardFallback = { bmp ->
+                    if (!bmp.isRecycled) bmp.recycle()
+                },
                 extractor = bitmapExtractor
             )
-            // Fallback: on static screens or devices whose Image.timestamp clock differs from
-            // elapsedRealtimeNanos(), read the latest available frame (overlay is already INVISIBLE).
-            if (frameResult.outcome == FrameOutcome.TIMEOUT && gen == activeGeneration) {
-                Log.w(TAG_FRAME, "clean_frame_timeout dropped=${frameResult.droppedCount}, falling back to latest frame")
-                val fallbackResult = coordinator.withLatestFrame(
-                    isCancelled = { gen != activeGeneration },
-                    extractor = bitmapExtractor
-                )
-                if (fallbackResult.outcome == FrameOutcome.ACQUIRED) {
-                    frameResult = fallbackResult.copy(droppedCount = frameResult.droppedCount)
-                }
-            }
 
             handler.post {
                 // Immediately restore overlay visibility after clean-frame poll finishes
@@ -489,6 +524,7 @@ class FloatingTranslatorService : Service() {
                 if (gen != activeGeneration) {
                     cropped?.recycle()
                     trace.finish(ScanResult.CANCELLED.name, reason = "stale_after_capture")
+                    reportStatus("Hủy", "Bị hủy sau khi chụp (gen cũ)", isError = false)
                     return@post
                 }
 
@@ -497,6 +533,7 @@ class FloatingTranslatorService : Service() {
                         if (cropped == null) {
                             trace.finish(ScanResult.FAILED.name, reason = "null_bitmap", isError = true)
                             finishScan(gen, ScanResult.FAILED)
+                            reportStatus("Null", "Ảnh chụp bị rỗng (null bitmap)", isError = true)
                             return@post
                         }
                         val sizeCheck = rotationGuard.onFrameDimensions(cropped.width, cropped.height)
@@ -509,13 +546,13 @@ class FloatingTranslatorService : Service() {
                             )
                             finishScan(gen, ScanResult.FAILED)
                             if (sizeCheck == ResizeCheckResult.REQUIRES_RESTART) {
-                                notifyRestartRequired()
+                                reportStatus("Rst", RotationResizeGuard.RESTART_REQUIRED_MESSAGE, isError = true)
                             } else {
-                                android.widget.Toast.makeText(
-                                    this,
-                                    "Khung hình chưa khớp kích thước sau xoay",
-                                    android.widget.Toast.LENGTH_SHORT
-                                ).show()
+                                reportStatus(
+                                    "Size",
+                                    "Sai kích thước: ảnh=${cropped.width}x${cropped.height} cần=${rotationGuard.expectedWidth}x${rotationGuard.expectedHeight}",
+                                    isError = true
+                                )
                             }
                             return@post
                         }
@@ -525,17 +562,14 @@ class FloatingTranslatorService : Service() {
                         cropped?.recycle()
                         trace.finish(ScanResult.CANCELLED.name, reason = "capture_cancelled")
                         finishScan(gen, ScanResult.CANCELLED)
+                        reportStatus("Hủy", "Chụp màn hình bị hủy", isError = false)
                     }
                     FrameOutcome.TIMEOUT -> {
                         cropped?.recycle()
                         trace.finish(ScanResult.TIMEOUT.name, reason = "clean_frame_timeout")
                         finishScan(gen, ScanResult.TIMEOUT)
                         Log.w(TAG_FRAME, "clean_frame_timeout dropped=${frameResult.droppedCount}")
-                        android.widget.Toast.makeText(
-                            this,
-                            "Không lấy được khung hình mới (timeout)",
-                            android.widget.Toast.LENGTH_SHORT
-                        ).show()
+                        reportStatus("TO", "Không nhận được khung hình nào (d=${frameResult.droppedCount})", isError = true)
                     }
                     FrameOutcome.ERROR -> {
                         cropped?.recycle()
@@ -546,11 +580,7 @@ class FloatingTranslatorService : Service() {
                         )
                         finishScan(gen, ScanResult.FAILED)
                         Log.e(TAG_FRAME, "clean_frame_error: ${frameResult.errorMessage}")
-                        android.widget.Toast.makeText(
-                            this,
-                            "Lỗi chụp màn hình: ${frameResult.errorMessage ?: "unknown"}",
-                            android.widget.Toast.LENGTH_SHORT
-                        ).show()
+                        reportStatus("Lỗi", "Lỗi chụp màn hình: ${frameResult.errorMessage ?: "unknown"}", isError = true)
                     }
                 }
             }
@@ -565,6 +595,7 @@ class FloatingTranslatorService : Service() {
                 cropped.recycle()
                 trace.finish(ScanResult.EMPTY.name, reason = "identical_frame_signature")
                 finishScan(gen, ScanResult.EMPTY)
+                reportStatus("Same", "Khung hình không đổi", isError = false)
                 return
             }
             lastSignature = sig
@@ -641,11 +672,11 @@ class FloatingTranslatorService : Service() {
                         cropped.recycle()
                         trace.finish(ScanResult.EMPTY.name, reason = "no_valid_ocr_blocks")
                         finishScan(gen, ScanResult.EMPTY)
-                        android.widget.Toast.makeText(
-                            this,
-                            "Không tìm thấy chữ hợp lệ (raw=$rawCount, lọc=${rawCount - filteredOcrBlocks.size}, roi=$roiFilteredCount)",
-                            android.widget.Toast.LENGTH_SHORT
-                        ).show()
+                        reportStatus(
+                            "0ch",
+                            "0 chữ hợp lệ (raw=$rawCount, lọc=${rawCount - filteredOcrBlocks.size}, roi=$roiFilteredCount)",
+                            isError = false
+                        )
                         return@addOnSuccessListener
                     }
 
@@ -658,11 +689,7 @@ class FloatingTranslatorService : Service() {
                         cropped.recycle()
                         trace.finish(ScanResult.EMPTY.name, reason = "unchanged_ocr_signature")
                         finishScan(gen, ScanResult.EMPTY)
-                        android.widget.Toast.makeText(
-                            this,
-                            "Nội dung chữ không đổi",
-                            android.widget.Toast.LENGTH_SHORT
-                        ).show()
+                        reportStatus("Same", "Nội dung chữ không đổi", isError = false)
                         return@addOnSuccessListener
                     }
 
@@ -691,13 +718,24 @@ class FloatingTranslatorService : Service() {
                                     overlayView?.clear()
                                     trace.finish(ScanResult.FAILED.name, reason = "all_translations_omitted", isError = true)
                                     finishScan(gen, ScanResult.FAILED)
+                                    reportStatus(
+                                        "Omit",
+                                        "Dịch thất bại hết (blocks=${blocks.size}, fail=$failedCount, to=$timeoutCount, fb=${translationFallbackPolicy.enabled})",
+                                        isError = true
+                                    )
                                 } else {
+                                    lastStatusMessage = "Đã dịch ${results.size} block (fb=$fallbackCount)"
                                     trace.markRenderStarted()
                                     lastRenderedSignature = renderedSig
                                     overlayView?.updateBlocks(results)
                                     trace.markRenderFinished(results.size)
                                     val applied = finishScan(gen, ScanResult.SUCCESS, results.size)
                                     trace.finish(ScanResult.SUCCESS.name)
+                                    try {
+                                        val manager = getSystemService(NotificationManager::class.java)
+                                        manager.notify(NOTIFICATION_ID, buildNotification())
+                                    } catch (_: Throwable) {
+                                    }
                                     if (applied && stateMachine.state == OverlayState.SHOWING) {
                                         startBorderMonitor(activeEntries)
                                     }
@@ -819,11 +857,7 @@ class FloatingTranslatorService : Service() {
                         isError = true
                     )
                     finishScan(gen, ScanResult.FAILED)
-                    android.widget.Toast.makeText(
-                        this,
-                        "Lỗi OCR: ${err.message ?: "unknown"}",
-                        android.widget.Toast.LENGTH_SHORT
-                    ).show()
+                    reportStatus("OCR!", "Lỗi OCR: ${err.message ?: "unknown"}", isError = true)
                 }
         } catch (t: Exception) {
             if (!cropped.isRecycled) cropped.recycle()
@@ -833,11 +867,7 @@ class FloatingTranslatorService : Service() {
                 isError = true
             )
             finishScan(gen, ScanResult.FAILED)
-            android.widget.Toast.makeText(
-                this,
-                "Lỗi xử lý ảnh: ${t.message ?: t::class.java.simpleName}",
-                android.widget.Toast.LENGTH_SHORT
-            ).show()
+            reportStatus("Err", "Lỗi xử lý ảnh: ${t.message ?: t::class.java.simpleName}", isError = true)
         }
     }
 
@@ -1189,7 +1219,7 @@ class FloatingTranslatorService : Service() {
             fallbackPendingIntent
         ).build()
 
-        val modeHint = if (debugRoiFilter.enabled) {
+        val modeHint = lastStatusMessage ?: if (debugRoiFilter.enabled) {
             "Đang bật ROI debug (vùng thoại dưới)."
         } else {
             "Chạm nút nổi để dịch; giữ lâu để bật/tắt ROI debug."

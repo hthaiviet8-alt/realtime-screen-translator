@@ -74,13 +74,31 @@ class FrameCoordinator(
         timeoutMs: Long,
         pollIntervalMs: Long = 16L,
         isCancelled: () -> Boolean = { false },
+        allowStaleFallbackOnTimeout: Boolean = false,
+        onDiscardFallback: (T) -> Unit = {},
         extractor: (CapturedFrame) -> T
     ): FrameResult<T> {
         val deadlineMs = timeoutClockMs() + timeoutMs.coerceAtLeast(0L)
         var localDropped = 0
+        var hasStaleFallback = false
+        var staleFallbackValue: T? = null
+        var staleFallbackTimestamp = 0L
+
+        fun clearStaleFallback() {
+            if (hasStaleFallback) {
+                val old = staleFallbackValue
+                staleFallbackValue = null
+                hasStaleFallback = false
+                staleFallbackTimestamp = 0L
+                if (old != null) {
+                    try { onDiscardFallback(old) } catch (_: Throwable) {}
+                }
+            }
+        }
 
         while (true) {
             if (isCancelled()) {
+                clearStaleFallback()
                 return FrameResult(
                     outcome = FrameOutcome.CANCELLED,
                     droppedCount = localDropped
@@ -91,12 +109,14 @@ class FrameCoordinator(
                 acquireAndProcessLocked(
                     minTimestampNanos = minTimestampNanos,
                     acceptAnyTimestamp = false,
+                    captureStaleFallback = allowStaleFallbackOnTimeout,
                     extractor = extractor
                 )
             }
 
             when (attempt.status) {
                 AttemptStatus.OK -> {
+                    clearStaleFallback()
                     return FrameResult(
                         outcome = FrameOutcome.ACQUIRED,
                         value = attempt.value,
@@ -106,11 +126,18 @@ class FrameCoordinator(
                 }
                 AttemptStatus.DROPPED_STALE -> {
                     localDropped++
+                    if (allowStaleFallbackOnTimeout && attempt.value != null) {
+                        clearStaleFallback()
+                        staleFallbackValue = attempt.value
+                        staleFallbackTimestamp = attempt.timestampNanos
+                        hasStaleFallback = true
+                    }
                 }
                 AttemptStatus.NO_FRAME -> {
                     // Wait until next poll interval or timeout.
                 }
                 AttemptStatus.ERROR -> {
+                    clearStaleFallback()
                     return FrameResult(
                         outcome = FrameOutcome.ERROR,
                         droppedCount = localDropped,
@@ -121,6 +148,22 @@ class FrameCoordinator(
 
             val remaining = deadlineMs - timeoutClockMs()
             if (remaining <= 0L) {
+                if (hasStaleFallback && staleFallbackValue != null) {
+                    val value = staleFallbackValue
+                    val ts = staleFallbackTimestamp
+                    staleFallbackValue = null
+                    hasStaleFallback = false
+                    logger(
+                        "frame_fallback_stale",
+                        "ts=$ts dropped_frame_count=$localDropped"
+                    )
+                    return FrameResult(
+                        outcome = FrameOutcome.ACQUIRED,
+                        value = value,
+                        timestampNanos = ts,
+                        droppedCount = localDropped
+                    )
+                }
                 return FrameResult(
                     outcome = FrameOutcome.TIMEOUT,
                     droppedCount = localDropped
@@ -131,6 +174,7 @@ class FrameCoordinator(
                 sleepMs(minOf(pollIntervalMs.coerceAtLeast(1L), remaining))
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
+                clearStaleFallback()
                 return FrameResult(
                     outcome = FrameOutcome.CANCELLED,
                     droppedCount = localDropped
@@ -193,6 +237,7 @@ class FrameCoordinator(
     private fun <T> acquireAndProcessLocked(
         minTimestampNanos: Long,
         acceptAnyTimestamp: Boolean,
+        captureStaleFallback: Boolean = false,
         extractor: (CapturedFrame) -> T
     ): AttemptResult<T> {
         val rawFrame = try {
@@ -221,7 +266,13 @@ class FrameCoordinator(
                     "frame_dropped",
                     "ts=$ts minTs=$minTimestampNanos dropped_frame_count=$droppedCount"
                 )
-                AttemptResult(AttemptStatus.DROPPED_STALE, timestampNanos = ts)
+                val fallback = if (captureStaleFallback) {
+                    frame.buffer.rewind()
+                    extractor(frame)
+                } else {
+                    null
+                }
+                AttemptResult(AttemptStatus.DROPPED_STALE, value = fallback, timestampNanos = ts)
             } else {
                 frame.buffer.rewind()
                 val extracted = extractor(frame)

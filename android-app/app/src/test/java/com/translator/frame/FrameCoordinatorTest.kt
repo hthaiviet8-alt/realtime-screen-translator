@@ -149,4 +149,66 @@ class FrameCoordinatorTest {
         // Clamped out-of-bounds (99, 99) -> (1,1)
         assertEquals(76, FrameCoordinator.readPixelLuma(buffer, width, height, rowStride, pixelStride, 99, 99))
     }
+
+    @Test
+    fun pollCleanFrame_returnsStaleFallbackOnTimeoutWhenEnabled() {
+        val stale1 = FakeFrame(4, 4, timestampNanos = 50L)
+        val stale2 = FakeFrame(8, 8, timestampNanos = 80L)
+        val discarded = mutableListOf<Long>()
+        var nowMs = 0L
+
+        val coordinator = FrameCoordinator(
+            source = queueSource(stale1, stale2, null, null),
+            timeoutClockMs = { nowMs },
+            sleepMs = { nowMs += it }
+        )
+
+        val result = coordinator.pollCleanFrame(
+            minTimestampNanos = 100L,
+            timeoutMs = 40L,
+            pollIntervalMs = 15L,
+            allowStaleFallbackOnTimeout = true,
+            onDiscardFallback = { discarded.add(it) }
+        ) { it.timestampNanos }
+
+        assertEquals(FrameOutcome.ACQUIRED, result.outcome)
+        assertEquals(80L, result.value)
+        assertEquals(2, result.droppedCount)
+        assertEquals(listOf(50L), discarded)
+        assertEquals(1, stale1.closeCalls)
+        assertEquals(1, stale2.closeCalls)
+        val counters = coordinator.snapshotCounters()
+        assertEquals(counters.acquired, counters.closed)
+    }
+
+    @Test
+    fun pollCleanFrame_discardsStaleFallbackWhenCleanFrameArrivesLater() {
+        val stale = FakeFrame(4, 4, timestampNanos = 50L)
+        val clean = FakeFrame(4, 4, timestampNanos = 150L)
+        val discarded = mutableListOf<Long>()
+        var nowMs = 0L
+
+        val coordinator = FrameCoordinator(
+            source = queueSource(stale, clean),
+            timeoutClockMs = { nowMs },
+            sleepMs = { nowMs += it }
+        )
+
+        val result = coordinator.pollCleanFrame(
+            minTimestampNanos = 100L,
+            timeoutMs = 100L,
+            pollIntervalMs = 10L,
+            allowStaleFallbackOnTimeout = true,
+            onDiscardFallback = { discarded.add(it) }
+        ) { it.timestampNanos }
+
+        assertEquals(FrameOutcome.ACQUIRED, result.outcome)
+        assertEquals(150L, result.value)
+        assertEquals(1, result.droppedCount)
+        assertEquals(listOf(50L), discarded)
+        assertEquals(1, stale.closeCalls)
+        assertEquals(1, clean.closeCalls)
+        val counters = coordinator.snapshotCounters()
+        assertEquals(counters.acquired, counters.closed)
+    }
 }
