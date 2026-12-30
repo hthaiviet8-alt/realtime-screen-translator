@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -31,20 +31,10 @@ jobs:
         working-directory: android-app
         run: gradle testDebugUnitTest assembleDebug --no-daemon
 
+      # P0: Public/prerelease publish disabled until G-1, P5 release signing,
+      # and migration gates pass (Plan V3 Section 12).
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: app-debug-v3.2-pkg1
           path: android-app/app/build/outputs/apk/debug/app-debug.apk
-
-      - name: Publish Prerelease APK (v3.2-pkg1-debug)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release delete v3.2-pkg1-debug --yes || true
-          git tag -f v3.2-pkg1-debug
-          git push -f origin v3.2-pkg1-debug
-          gh release create v3.2-pkg1-debug android-app/app/build/outputs/apk/debug/app-debug.apk \
-            --prerelease \
-            --title "Overlay v3.2 Gói 1 — Debug APK" \
-            --notes "Direct debug APK download from branch \`feat/v3-pkg1\` (includes LeakCanary + SpikeG10Probe for vivo OriginOS verification)."
