@@ -50,6 +50,11 @@ import com.translator.frame.ImageReaderFrameSource
 import com.translator.overlay.TranslatedBlock
 import com.translator.overlay.TransparentOverlayView
 import com.translator.spike.SpikeG10Probe
+import com.translator.state.BubbleUiAction
+import com.translator.state.OverlayState
+import com.translator.state.OverlayStateMachine
+import com.translator.state.ResetReason
+import com.translator.state.ScanResult
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -76,10 +81,9 @@ class FloatingTranslatorService : Service() {
     private var translatorReady = false
 
     private val handler = Handler(Looper.getMainLooper())
-    private var isTranslating = false
-    private var isProcessing = false
+    private val stateMachine = OverlayStateMachine()
     @Volatile
-    private var scanGeneration = 0L
+    private var activeGeneration = 0L
     private var lastSignature = 0L
     private var lastRenderedSignature = ""
     private val translationCache = LinkedHashMap<String, String>(256, 0.75f, true)
@@ -108,14 +112,66 @@ class FloatingTranslatorService : Service() {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
                 Log.d(TAG_BORDER, "monitor_stop reason=ACTION_SCREEN_OFF")
                 stopBorderMonitor()
+                resetState(ResetReason.SCREEN_OFF)
             }
         }
     }
 
-    private fun triggerSingleScan() {
+    private fun finishScan(gen: Long, result: ScanResult, blockCount: Int = 0): Boolean {
+        val outcome = stateMachine.onScanFinished(gen, result, blockCount)
+        activeGeneration = stateMachine.generation
+        if (outcome.applied) {
+            renderBubbleState(outcome.newState)
+        }
+        return outcome.applied
+    }
+
+    private fun resetState(reason: ResetReason) {
+        val outcome = stateMachine.cancelOrReset(reason)
+        activeGeneration = stateMachine.generation
+        if (outcome.applied || reason != ResetReason.USER_STOP) {
+            renderBubbleState(stateMachine.state)
+        }
+        if (outcome.shouldShowRescanHint) {
+            showRescanHint()
+        }
+    }
+
+    private fun showRescanHint() {
+        android.widget.Toast.makeText(
+            this,
+            OverlayStateMachine.RESCAN_HINT_TEXT,
+            android.widget.Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun renderBubbleState(state: OverlayState) {
+        val tv = bubbleView as? TextView ?: return
+        val bg = tv.background as? GradientDrawable
+        when (state) {
+            OverlayState.IDLE -> {
+                tv.text = "Dịch"
+                tv.alpha = 0.48f
+                tv.isEnabled = true
+                bg?.setColor(Color.argb(145, 25, 118, 210))
+            }
+            OverlayState.SCANNING -> {
+                tv.text = "Quét"
+                tv.alpha = 0.7f
+                tv.isEnabled = false
+                bg?.setColor(Color.argb(175, 245, 124, 0))
+            }
+            OverlayState.SHOWING -> {
+                tv.text = "Đang"
+                tv.alpha = 0.55f
+                tv.isEnabled = true
+                bg?.setColor(Color.argb(145, 46, 125, 50))
+            }
+        }
+    }
+
+    private fun triggerSingleScan(gen: Long) {
         stopBorderMonitor()
-        val gen = ++scanGeneration
-        isProcessing = true
         lastSignature = 0L
         lastRenderedSignature = ""
         val overlay = overlayView
@@ -125,7 +181,7 @@ class FloatingTranslatorService : Service() {
             // Wait 2 compositor frames, then record clean-frame gate timestamp
             overlay.postOnAnimation {
                 overlay.postOnAnimation {
-                    if (gen == scanGeneration) {
+                    if (gen == activeGeneration) {
                         captureAndTranslate(gen, gateClockNanos())
                     }
                 }
@@ -246,6 +302,13 @@ class FloatingTranslatorService : Service() {
             override fun onStop() {
                 Log.d(TAG_BORDER, "monitor_stop reason=MediaProjection.onStop")
                 stopBorderMonitor()
+                overlayView?.clear()
+                resetState(ResetReason.PROJECTION_STOPPED)
+                android.widget.Toast.makeText(
+                    this@FloatingTranslatorService,
+                    "Quyền chụp màn hình đã dừng — cần bắt đầu lại",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
                 stopSelf()
             }
         }, handler)
@@ -281,7 +344,7 @@ class FloatingTranslatorService : Service() {
     private fun captureAndTranslate(gen: Long, minTimestampNanos: Long) {
         val coordinator = frameCoordinator ?: run {
             overlayView?.visibility = View.VISIBLE
-            if (gen == scanGeneration) isProcessing = false
+            finishScan(gen, ScanResult.FAILED)
             return
         }
 
@@ -289,7 +352,7 @@ class FloatingTranslatorService : Service() {
             val frameResult = coordinator.pollCleanFrame(
                 minTimestampNanos = minTimestampNanos,
                 timeoutMs = CLEAN_FRAME_TIMEOUT_MS,
-                isCancelled = { gen != scanGeneration }
+                isCancelled = { gen != activeGeneration }
             ) { frame ->
                 val rowPadding = frame.rowStride - frame.pixelStride * frame.width
                 val bitmapWidth = frame.width + rowPadding / frame.pixelStride
@@ -309,7 +372,7 @@ class FloatingTranslatorService : Service() {
                 overlayView?.visibility = View.VISIBLE
 
                 val cropped = frameResult.value
-                if (gen != scanGeneration) {
+                if (gen != activeGeneration) {
                     cropped?.recycle()
                     return@post
                 }
@@ -317,17 +380,18 @@ class FloatingTranslatorService : Service() {
                 when (frameResult.outcome) {
                     FrameOutcome.ACQUIRED -> {
                         if (cropped == null) {
-                            isProcessing = false
+                            finishScan(gen, ScanResult.FAILED)
                             return@post
                         }
                         processCapturedBitmap(gen, cropped)
                     }
                     FrameOutcome.CANCELLED -> {
                         cropped?.recycle()
+                        finishScan(gen, ScanResult.CANCELLED)
                     }
                     FrameOutcome.TIMEOUT -> {
                         cropped?.recycle()
-                        isProcessing = false
+                        finishScan(gen, ScanResult.TIMEOUT)
                         Log.w(TAG_FRAME, "clean_frame_timeout dropped=${frameResult.droppedCount}")
                         android.widget.Toast.makeText(
                             this,
@@ -337,7 +401,7 @@ class FloatingTranslatorService : Service() {
                     }
                     FrameOutcome.ERROR -> {
                         cropped?.recycle()
-                        isProcessing = false
+                        finishScan(gen, ScanResult.FAILED)
                         Log.e(TAG_FRAME, "clean_frame_error: ${frameResult.errorMessage}")
                     }
                 }
@@ -351,7 +415,7 @@ class FloatingTranslatorService : Service() {
             val sig = computeQuickSignature(cropped)
             if (sig == lastSignature) {
                 cropped.recycle()
-                isProcessing = false
+                finishScan(gen, ScanResult.EMPTY)
                 return
             }
             lastSignature = sig
@@ -359,7 +423,7 @@ class FloatingTranslatorService : Service() {
             val input = InputImage.fromBitmap(cropped, 0)
             recognizer.process(input)
                 .addOnSuccessListener { visionText ->
-                    if (gen != scanGeneration) {
+                    if (gen != activeGeneration) {
                         cropped.recycle()
                         return@addOnSuccessListener
                     }
@@ -394,7 +458,7 @@ class FloatingTranslatorService : Service() {
                         lastRenderedSignature = ""
                         overlayView?.clear()
                         cropped.recycle()
-                        isProcessing = false
+                        finishScan(gen, ScanResult.EMPTY)
                         return@addOnSuccessListener
                     }
 
@@ -405,7 +469,7 @@ class FloatingTranslatorService : Service() {
                     }
                     if (renderedSig == lastRenderedSignature) {
                         cropped.recycle()
-                        isProcessing = false
+                        finishScan(gen, ScanResult.EMPTY)
                         return@addOnSuccessListener
                     }
 
@@ -416,11 +480,13 @@ class FloatingTranslatorService : Service() {
 
                     fun finishIfReady() {
                         if (remaining == 0) {
-                            if (gen == scanGeneration) {
+                            if (gen == activeGeneration) {
                                 lastRenderedSignature = renderedSig
                                 overlayView?.updateBlocks(results)
-                                startBorderMonitor(activeEntries)
-                                isProcessing = false
+                                val applied = finishScan(gen, ScanResult.SUCCESS, results.size)
+                                if (applied && stateMachine.state == OverlayState.SHOWING) {
+                                    startBorderMonitor(activeEntries)
+                                }
                             }
                             cropped.recycle()
                         }
@@ -483,11 +549,11 @@ class FloatingTranslatorService : Service() {
                 }
                 .addOnFailureListener {
                     cropped.recycle()
-                    if (gen == scanGeneration) isProcessing = false
+                    finishScan(gen, ScanResult.FAILED)
                 }
         } catch (_: Exception) {
             if (!cropped.isRecycled) cropped.recycle()
-            if (gen == scanGeneration) isProcessing = false
+            finishScan(gen, ScanResult.FAILED)
         }
     }
 
@@ -594,7 +660,7 @@ class FloatingTranslatorService : Service() {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) toggleTranslation(bubble)
+                    if (!moved) onBubbleTapped()
                     true
                 }
                 else -> false
@@ -603,35 +669,27 @@ class FloatingTranslatorService : Service() {
 
         windowManager.addView(bubble, params)
         bubbleView = bubble
+        renderBubbleState(stateMachine.state)
     }
 
-    private fun toggleTranslation(bubble: TextView) {
-        isTranslating = !isTranslating
-        val bg = bubble.background as? GradientDrawable
-        if (isTranslating) {
-            bubble.text = "Đang"
-            bubble.alpha = 0.55f
-            bg?.setColor(Color.argb(145, 46, 125, 50))
-            lastSignature = 0L
-            lastRenderedSignature = ""
-            triggerSingleScan()
-        } else {
-            // Invalidate any in-flight OCR/translation callback immediately
-            stopBorderMonitor()
-            scanGeneration++
-            isProcessing = false
-            lastRenderedSignature = ""
-            resetBubbleToIdle()
-            overlayView?.clear()
+    private fun onBubbleTapped() {
+        val (action, gen) = stateMachine.onBubbleTap()
+        activeGeneration = stateMachine.generation
+        when (action) {
+            BubbleUiAction.START_SCAN -> {
+                renderBubbleState(OverlayState.SCANNING)
+                triggerSingleScan(gen)
+            }
+            BubbleUiAction.CLEAR_OVERLAY -> {
+                stopBorderMonitor()
+                lastRenderedSignature = ""
+                overlayView?.clear()
+                renderBubbleState(OverlayState.IDLE)
+            }
+            BubbleUiAction.NONE -> {
+                // Ignore duplicate taps while SCANNING.
+            }
         }
-    }
-
-    private fun resetBubbleToIdle() {
-        isTranslating = false
-        val tv = bubbleView as? TextView ?: return
-        tv.text = "Dịch"
-        tv.alpha = 0.48f
-        (tv.background as? GradientDrawable)?.setColor(Color.argb(145, 25, 118, 210))
     }
 
     private fun startBorderMonitor(entries: List<ActiveOverlayBlock>) {
@@ -658,7 +716,7 @@ class FloatingTranslatorService : Service() {
         stopBorderMonitor()
         lastRenderedSignature = ""
         overlayView?.clear()
-        resetBubbleToIdle()
+        resetState(ResetReason.SAMPLER_ERROR)
         android.widget.Toast.makeText(
             this,
             "Lỗi kiểm tra nền ($reason) — đã xóa overlay",
@@ -707,7 +765,7 @@ class FloatingTranslatorService : Service() {
                             handleBorderSamplerError("empty_samples")
                             return@post
                         }
-                        var removedAny = false
+                        var removedCount = 0
                         val iterator = activeBlocks.iterator()
                         while (iterator.hasNext()) {
                             val block = iterator.next()
@@ -720,20 +778,31 @@ class FloatingTranslatorService : Service() {
                             }
                             if (check.state == BorderEvidenceState.INVALID) {
                                 iterator.remove()
-                                removedAny = true
+                                removedCount++
                             }
                         }
 
-                        if (removedAny) {
-                            if (activeBlocks.isEmpty()) {
+                        if (removedCount > 0) {
+                            val remainingCount = activeBlocks.size
+                            val outcome = stateMachine.onBlocksInvalidated(removedCount, remainingCount)
+                            activeGeneration = stateMachine.generation
+
+                            if (remainingCount == 0) {
                                 Log.d(TAG_BORDER, "monitor_stop reason=all_blocks_invalid")
                                 stopBorderMonitor()
                                 lastRenderedSignature = ""
                                 overlayView?.clear()
-                                resetBubbleToIdle()
+                                // Order per G1.3: switch to IDLE / "Dịch" FIRST, then show hint.
+                                renderBubbleState(OverlayState.IDLE)
+                                if (outcome.shouldShowRescanHint) {
+                                    showRescanHint()
+                                }
                                 return@post
                             } else {
                                 overlayView?.updateBlocks(activeBlocks.map { it.translated })
+                                if (outcome.shouldShowRescanHint) {
+                                    showRescanHint()
+                                }
                             }
                         }
 
@@ -782,8 +851,8 @@ class FloatingTranslatorService : Service() {
     }
 
     override fun onDestroy() {
-        isTranslating = false
         stopBorderMonitor()
+        resetState(ResetReason.USER_STOP)
         if (screenOffReceiverRegistered) {
             try {
                 unregisterReceiver(screenOffReceiver)
@@ -791,8 +860,7 @@ class FloatingTranslatorService : Service() {
             }
             screenOffReceiverRegistered = false
         }
-        scanGeneration++
-        isProcessing = false
+        activeGeneration++
         handler.removeCallbacksAndMessages(null)
         captureExecutor.shutdownNow()
         frameCoordinator?.let { fc ->
