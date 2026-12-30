@@ -47,6 +47,8 @@ import com.translator.border.BoxBounds
 import com.translator.frame.FrameCoordinator
 import com.translator.frame.FrameOutcome
 import com.translator.frame.ImageReaderFrameSource
+import com.translator.frame.ResizeCheckResult
+import com.translator.frame.RotationResizeGuard
 import com.translator.overlay.TranslatedBlock
 import com.translator.overlay.TransparentOverlayView
 import com.translator.spike.SpikeG10Probe
@@ -98,12 +100,19 @@ class FloatingTranslatorService : Service() {
     private val borderSampler = BorderSampler(
         logger = { event, details -> Log.d(TAG_BORDER, "$event $details") }
     )
+    private val rotationGuard = RotationResizeGuard()
+    private var resizeVerifyGeneration = 0L
     private var activeBlocks: MutableList<ActiveOverlayBlock> = mutableListOf()
     private var borderMonitorRunning = false
     private var borderMonitorGeneration = 0L
     private val borderCheckRunnable = object : Runnable {
         override fun run() {
             runBorderCheckTick(borderMonitorGeneration)
+        }
+    }
+    private val resizeVerifyRunnable = object : Runnable {
+        override fun run() {
+            verifyResizedFrameTick(resizeVerifyGeneration)
         }
     }
     private var screenOffReceiverRegistered = false
@@ -200,8 +209,10 @@ class FloatingTranslatorService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val TAG_FRAME = "FrameCoordinator"
         private const val TAG_BORDER = "BorderSampler"
+        private const val TAG_ROTATION = "RotationGuard"
         private const val CLEAN_FRAME_TIMEOUT_MS = 350L
         private const val BORDER_POLL_INTERVAL_MS = 500L
+        private const val RESIZE_VERIFY_POLL_MS = 60L
     }
 
     override fun onCreate() {
@@ -322,6 +333,7 @@ class FloatingTranslatorService : Service() {
 
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
+        rotationGuard.onProjectionStarted(width, height)
         frameCoordinator = FrameCoordinator(
             source = ImageReaderFrameSource(
                 imageReader = reader,
@@ -381,6 +393,21 @@ class FloatingTranslatorService : Service() {
                     FrameOutcome.ACQUIRED -> {
                         if (cropped == null) {
                             finishScan(gen, ScanResult.FAILED)
+                            return@post
+                        }
+                        val sizeCheck = rotationGuard.onFrameDimensions(cropped.width, cropped.height)
+                        if (sizeCheck != ResizeCheckResult.READY) {
+                            cropped.recycle()
+                            finishScan(gen, ScanResult.FAILED)
+                            if (sizeCheck == ResizeCheckResult.REQUIRES_RESTART) {
+                                notifyRestartRequired()
+                            } else {
+                                android.widget.Toast.makeText(
+                                    this,
+                                    "Khung hình chưa khớp kích thước sau xoay",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            }
                             return@post
                         }
                         processCapturedBitmap(gen, cropped)
@@ -673,6 +700,18 @@ class FloatingTranslatorService : Service() {
     }
 
     private fun onBubbleTapped() {
+        if (stateMachine.state == OverlayState.IDLE && !rotationGuard.canStartScan()) {
+            if (rotationGuard.requiresRestart) {
+                notifyRestartRequired()
+            } else {
+                android.widget.Toast.makeText(
+                    this,
+                    "Đang cập nhật kích thước sau xoay màn hình...",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+            return
+        }
         val (action, gen) = stateMachine.onBubbleTap()
         activeGeneration = stateMachine.generation
         when (action) {
@@ -845,12 +884,125 @@ class FloatingTranslatorService : Service() {
             .build()
     }
 
+    private fun notifyRestartRequired() {
+        Log.e(TAG_ROTATION, "restart_required: ${RotationResizeGuard.RESTART_REQUIRED_MESSAGE}")
+        android.widget.Toast.makeText(
+            this,
+            RotationResizeGuard.RESTART_REQUIRED_MESSAGE,
+            android.widget.Toast.LENGTH_LONG
+        ).show()
+    }
+
+    private fun cancelResizeVerify() {
+        resizeVerifyGeneration++
+        handler.removeCallbacks(resizeVerifyRunnable)
+    }
+
+    private fun verifyResizedFrameTick(verifyGen: Long) {
+        if (verifyGen != resizeVerifyGeneration || !rotationGuard.awaitingResizeMatch) return
+        val coordinator = frameCoordinator ?: run {
+            rotationGuard.onVerificationTimeout()
+            notifyRestartRequired()
+            return
+        }
+
+        captureExecutor.execute {
+            val result = coordinator.withLatestFrame(
+                isCancelled = { verifyGen != resizeVerifyGeneration }
+            ) { frame ->
+                frame.width to frame.height
+            }
+
+            handler.post {
+                if (verifyGen != resizeVerifyGeneration) return@post
+                when (result.outcome) {
+                    FrameOutcome.CANCELLED -> return@post
+                    FrameOutcome.ACQUIRED -> {
+                        val (fw, fh) = result.value ?: return@post
+                        val check = rotationGuard.onFrameDimensions(fw, fh)
+                        Log.i(
+                            TAG_ROTATION,
+                            "verify_frame got=${fw}x${fh} expected=${rotationGuard.expectedWidth}x${rotationGuard.expectedHeight} result=$check"
+                        )
+                        when (check) {
+                            ResizeCheckResult.READY -> Unit
+                            ResizeCheckResult.AWAITING_SIZE_MATCH ->
+                                handler.postDelayed(resizeVerifyRunnable, RESIZE_VERIFY_POLL_MS)
+                            ResizeCheckResult.REQUIRES_RESTART -> notifyRestartRequired()
+                        }
+                    }
+                    FrameOutcome.TIMEOUT -> {
+                        val check = rotationGuard.onFrameDimensions(-1, -1)
+                        if (check == ResizeCheckResult.REQUIRES_RESTART) {
+                            Log.w(TAG_ROTATION, "verify_timeout waiting for resized frame")
+                            notifyRestartRequired()
+                        } else {
+                            handler.postDelayed(resizeVerifyRunnable, RESIZE_VERIFY_POLL_MS)
+                        }
+                    }
+                    FrameOutcome.ERROR -> {
+                        Log.e(TAG_ROTATION, "verify_error: ${result.errorMessage}")
+                        rotationGuard.onVerificationTimeout()
+                        notifyRestartRequired()
+                    }
+                }
+            }
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        SpikeG10Probe.onConfigChangedProbe(newConfig, windowManager, virtualDisplay)
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(metrics)
+        val newW = metrics.widthPixels
+        val newH = metrics.heightPixels
+        val newDpi = metrics.densityDpi
+
+        if (!rotationGuard.hasDimensionChanged(newW, newH)) {
+            return
+        }
+
+        // Section 1.6 step 1: increment generation, cancel active scans, clear blocks, state -> IDLE
+        cancelResizeVerify()
+        stopBorderMonitor()
+        lastSignature = 0L
+        lastRenderedSignature = ""
+        overlayView?.clear()
+        resetState(ResetReason.ROTATION)
+
+        val vd = virtualDisplay
+        if (vd == null) {
+            rotationGuard.onResizeRequested(newW, newH, resizeSucceeded = false)
+            notifyRestartRequired()
+            return
+        }
+
+        // Section 1.6 step 2: resize existing VirtualDisplay (never create a second VirtualDisplay)
+        val resizeSucceeded = try {
+            vd.resize(newW, newH, newDpi)
+            Log.i(TAG_ROTATION, "resize_ok requested=${newW}x${newH} dpi=$newDpi")
+            Log.i(SpikeG10Probe.TAG, "RESIZE_OK requested=${newW}x${newH} dpi=$newDpi")
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG_ROTATION, "resize_fail: ${t::class.java.simpleName}: ${t.message}")
+            Log.e(SpikeG10Probe.TAG, "RESIZE_FAIL: ${t::class.java.simpleName}: ${t.message}")
+            false
+        }
+
+        val reqResult = rotationGuard.onResizeRequested(newW, newH, resizeSucceeded)
+        if (reqResult == ResizeCheckResult.REQUIRES_RESTART) {
+            notifyRestartRequired()
+            return
+        }
+
+        // Section 1.6 step 3: confirm first frame matches new dimensions before allowing scans
+        ++resizeVerifyGeneration
+        handler.postDelayed(resizeVerifyRunnable, RESIZE_VERIFY_POLL_MS)
     }
 
     override fun onDestroy() {
+        cancelResizeVerify()
         stopBorderMonitor()
         resetState(ResetReason.USER_STOP)
         if (screenOffReceiverRegistered) {
