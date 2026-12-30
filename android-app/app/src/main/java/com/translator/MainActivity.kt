@@ -89,11 +89,19 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val latencyTestBtn = Button(this).apply {
+            text = "Test latency nội bộ (G-1)"
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, LatencyTestActivity::class.java))
+            }
+        }
+
         layout.addView(title)
         layout.addView(statusText)
         layout.addView(overlayBtn)
         layout.addView(startBtn)
         layout.addView(stopBtn)
+        layout.addView(latencyTestBtn)
         setContentView(layout)
     }
 

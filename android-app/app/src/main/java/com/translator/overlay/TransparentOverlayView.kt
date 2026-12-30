@@ -50,8 +50,11 @@ class TransparentOverlayView(context: Context) : View(context) {
 
     fun updateBlocks(newBlocks: List<TranslatedBlock>) {
         blocks = newBlocks
+        pendingRenderLog = newBlocks.isNotEmpty()
         postInvalidate()
     }
+
+    private var pendingRenderLog = false
 
     fun setDebugRoiBounds(rect: RectF?) {
         debugRoiRect = rect
@@ -60,6 +63,7 @@ class TransparentOverlayView(context: Context) : View(context) {
 
     fun clear() {
         blocks = emptyList()
+        pendingRenderLog = false
         postInvalidate()
     }
 
@@ -70,6 +74,13 @@ class TransparentOverlayView(context: Context) : View(context) {
         // Intentionally NO canvas background color drawn.
         debugRoiRect?.let { roi ->
             canvas.drawRect(roi, debugRoiPaint)
+        }
+        if (pendingRenderLog && blocks.isNotEmpty()) {
+            pendingRenderLog = false
+            android.util.Log.i(
+                "LatencyProbe",
+                "translation_rendered ts_ns=${android.os.SystemClock.elapsedRealtimeNanos()} blocks=${blocks.size}"
+            )
         }
         for (block in blocks) {
             val boxWidth = block.bounds.width().toInt().coerceAtLeast(200)

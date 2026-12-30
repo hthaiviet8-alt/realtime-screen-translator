@@ -21,6 +21,10 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".LatencyTestActivity"
+            android:exported="false" />
+
         <service
             android:name=".service.FloatingTranslatorService"
             android:exported="false"
