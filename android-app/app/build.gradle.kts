@@ -12,8 +12,8 @@ android {
         minSdk = 26
         targetSdk = 34
         val buildNum = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1) + 1
-        versionCode = buildNum
-        versionName = "0.1.$buildNum"
+        versionCode = 100 + buildNum
+        versionName = "0.2.$buildNum"
 
         ndk {
             abiFilters += "arm64-v8a"
