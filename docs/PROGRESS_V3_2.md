@@ -4,8 +4,8 @@ Tệp này đánh dấu vị trí dừng hiện tại của kế hoạch **Overl
 
 - **Nhánh làm việc:** `feat/v3-pkg1` (chưa merge vào `main`, chưa đụng Release `latest`)
 - **Tag rollback nền:** `pre-v3-pkg1` → `b499521`
-- **Điểm dừng hiện tại:** Đã hoàn thành **G1.0 → G1.7**
-- **Bước kế tiếp:** **G1.8 — Hiển thị dự phòng OCR gốc khi dịch `FAILED` / `TIMEOUT`** (đánh dấu rõ block fallback, cờ bật/tắt debug, log số block fallback)
+- **Điểm dừng hiện tại:** Đã hoàn thành **G1.0 → G1.8**
+- **Bước kế tiếp:** **G1.9 — Observability bản gọn** (log có cấu trúc: `session_id`, `scan_id`, `generation`, `frame_timestamp`, thời gian từng bước, `block_count`, `dropped_frame_count`, lý do hủy/lỗi)
 
 ---
 
@@ -22,8 +22,9 @@ Tệp này đánh dấu vị trí dừng hiện tại của kế hoạch **Overl
 | **G1.5** | `704fe52` | `BlockOverlapResolver.kt` (thuần JVM, 3 thao tác tách biệt: Suppress `IoU > 0.7` & tương đồng / giữ confidence cao hơn, Merge cùng đoạn theo hướng đọc + khoảng cách dòng + mép trái + liền mạch, Reposition dịch theo thứ tự đọc; không xóa block ngắn như `Cancel`/`Resume`) + tích hợp vào `FloatingTranslatorService.kt` (log tag `BlockOverlap`) | `BlockOverlapResolverTest` (8/8) PASS |
 | **G1.6** | `c1cfe3f` | `DebugRoiFilter.kt` (thuần JVM, vùng chuẩn hóa `(0.05, 0.45, 0.95, 0.95)`, thích ứng dọc/ngang) + bật/tắt ngay trong phiên chơi tại `FloatingTranslatorService.kt` (**giữ lâu nút nổi** có rung haptic & **action `ROI: BẬT/TẮT` trên notification**), viền đứt nét debug không màu nền trên `TransparentOverlayView.kt`, log `DebugRoi` khi đổi cờ và mỗi lần quét (không chạm `MainActivity.kt`) | `DebugRoiFilterTest` (4/4) PASS |
 | **G1.7** | `c83d468` | Xóa `ScrollTrackingService.kt`, `res/xml/accessibility_service_config.xml` và chuỗi `accessibility_service_description` trong `strings.xml` (giữ `<resources>` rỗng hợp lệ, không còn tham chiếu treo) | `testDebugUnitTest` + `assembleDebug` PASS |
+| **G1.8** | `8b087a5` | `TranslationFallbackPolicy.kt` (thuần JVM, tiền tố `[OCR]` / `[Tải gói]`, bật/tắt debug, log `fallback_summary` gồm `total`/`fallback`/`failed`/`timeout`) + timeout dịch `3000 ms` + `AtomicBoolean` đảm bảo mỗi block hoàn tất 1 lần + hiển thị mờ `alpha=180` không nền trên `TransparentOverlayView.kt` + action `OCR dự phòng: BẬT/TẮT` trên notification (đã dọn luôn warning `Notification.Action.Builder` sang `Icon.createWithResource`) | `TranslationFallbackPolicyTest` (4/4) PASS |
 
-> **Lưu ý kiểm thử:** `testDebugUnitTest` PASS toàn bộ **36/36 test** (6 suite, 0 lỗi) và `assembleDebug` PASS tại `c83d468`. Trên VM build lần này `repo.maven.apache.org` trả HTTP `429`, nên Gradle chạy qua mirror chính thức của Google (`maven-central.storage-download.googleapis.com`) bằng `--init-script` tạm ngoài repo (không sửa cấu hình repo) và chế độ `--offline`. Có 1 warning nhỏ về constructor cũ của `Notification.Action.Builder` tại `FloatingTranslatorService.kt` (có thể dọn sang `Icon.createWithResource` sau). Chưa kiểm thử thực tế trên điện thoại vivo OriginOS vì môi trường build là VM Linux không gắn `adb`.
+> **Lưu ý kiểm thử:** `testDebugUnitTest` PASS toàn bộ **40/40 test** (7 suite, 0 lỗi) và `assembleDebug` PASS (0 warning biên dịch Kotlin) tại `8b087a5`. Trên VM build lần này `repo.maven.apache.org` trả HTTP `429`, nên Gradle chạy qua mirror chính thức của Google (`maven-central.storage-download.googleapis.com`) bằng `--init-script` tạm ngoài repo (không sửa cấu hình repo) và chế độ `--offline`. Chưa kiểm thử thực tế trên điện thoại vivo OriginOS vì môi trường build là VM Linux không gắn `adb`.
 
 ---
 
@@ -45,8 +46,8 @@ Tệp này đánh dấu vị trí dừng hiện tại của kế hoạch **Overl
 - [x] **G1.5** — Khử chồng block (3 thao tác tách biệt: Suppress / Merge / Reposition; không xóa block ngắn)
 - [x] **G1.6** — ROI debug bật/tắt trong phiên chơi (`FloatingTranslatorService`: giữ lâu nút nổi hoặc action trên notification)
 - [x] **G1.7** — Dọn cấu hình `AccessibilityService` cũ (`ScrollTrackingService.kt`, `accessibility_service_config.xml`, chuỗi mô tả)
-- [ ] **G1.8** — Hiển thị dự phòng OCR gốc khi dịch `FAILED` / `TIMEOUT` *(bước tiếp theo)*
-- [ ] **G1.9** — Observability bản gọn (log có cấu trúc: `session_id`, `scan_id`, `generation`, `frame_timestamp`, thời gian từng bước, `block_count`, `dropped_frame_count`)
+- [x] **G1.8** — Hiển thị dự phòng OCR gốc khi dịch `FAILED` / `TIMEOUT`
+- [ ] **G1.9** — Observability bản gọn (log có cấu trúc: `session_id`, `scan_id`, `generation`, `frame_timestamp`, thời gian từng bước, `block_count`, `dropped_frame_count`) *(bước tiếp theo)*
 - [ ] **G1.10** — Hoàn thiện bộ unit test JVM (thêm lọc rác OCR, điều kiện dừng monitor)
 - [ ] **G1.11** — Replay test cục bộ (debug, không commit dataset)
 - [ ] **G1.12** — LeakCanary (`debugImplementation`)
