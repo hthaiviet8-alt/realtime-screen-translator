@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -52,6 +53,9 @@ import com.translator.frame.FrameOutcome
 import com.translator.frame.ImageReaderFrameSource
 import com.translator.frame.ResizeCheckResult
 import com.translator.frame.RotationResizeGuard
+import com.translator.observability.LogSeverity
+import com.translator.observability.ScanObservability
+import com.translator.observability.ScanTrace
 import com.translator.ocr.BlockOverlapResolver
 import com.translator.ocr.OcrBlock
 import com.translator.overlay.TranslatedBlock
@@ -119,6 +123,8 @@ class FloatingTranslatorService : Service() {
         logger = { event, details -> Log.i(TAG_FALLBACK, "$event $details") }
     )
     private val rotationGuard = RotationResizeGuard()
+    private lateinit var observability: ScanObservability
+    private var activeScanTrace: ScanTrace? = null
     private var resizeVerifyGeneration = 0L
     private var activeBlocks: MutableList<ActiveOverlayBlock> = mutableListOf()
     private var borderMonitorRunning = false
@@ -156,6 +162,14 @@ class FloatingTranslatorService : Service() {
     private fun resetState(reason: ResetReason) {
         val outcome = stateMachine.cancelOrReset(reason)
         activeGeneration = stateMachine.generation
+        activeScanTrace?.let { trace ->
+            trace.finish(
+                outcome = ScanResult.CANCELLED.name,
+                reason = reason.name,
+                isError = reason == ResetReason.SAMPLER_ERROR
+            )
+            activeScanTrace = null
+        }
         if (outcome.applied || reason != ResetReason.USER_STOP) {
             renderBubbleState(stateMachine.state)
         }
@@ -201,6 +215,8 @@ class FloatingTranslatorService : Service() {
         stopBorderMonitor()
         lastSignature = 0L
         lastRenderedSignature = ""
+        val trace = observability.startScan(gen)
+        activeScanTrace = trace
         val overlay = overlayView
         overlay?.clear()
         if (overlay != null) {
@@ -209,12 +225,14 @@ class FloatingTranslatorService : Service() {
             overlay.postOnAnimation {
                 overlay.postOnAnimation {
                     if (gen == activeGeneration) {
-                        captureAndTranslate(gen, gateClockNanos())
+                        captureAndTranslate(gen, gateClockNanos(), trace)
+                    } else {
+                        trace.finish(ScanResult.CANCELLED.name, reason = "stale_before_capture")
                     }
                 }
             }
         } else {
-            captureAndTranslate(gen, gateClockNanos())
+            captureAndTranslate(gen, gateClockNanos(), trace)
         }
     }
 
@@ -243,6 +261,17 @@ class FloatingTranslatorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        val isDebugBuild = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        observability = ScanObservability(
+            verboseEnabled = isDebugBuild,
+            clockMs = { SystemClock.elapsedRealtime() },
+            sink = { severity, tag, message ->
+                when (severity) {
+                    LogSeverity.INFO -> Log.i(tag, message)
+                    LogSeverity.ERROR -> Log.e(tag, message)
+                }
+            }
+        )
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         createNotificationChannel()
         initTranslator()
@@ -368,6 +397,7 @@ class FloatingTranslatorService : Service() {
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
         rotationGuard.onProjectionStarted(width, height)
+        observability.startSession()
         frameCoordinator = FrameCoordinator(
             source = ImageReaderFrameSource(
                 imageReader = reader,
@@ -387,13 +417,15 @@ class FloatingTranslatorService : Service() {
         )
     }
 
-    private fun captureAndTranslate(gen: Long, minTimestampNanos: Long) {
+    private fun captureAndTranslate(gen: Long, minTimestampNanos: Long, trace: ScanTrace) {
         val coordinator = frameCoordinator ?: run {
             overlayView?.visibility = View.VISIBLE
+            trace.finish(ScanResult.FAILED.name, reason = "frame_coordinator_null", isError = true)
             finishScan(gen, ScanResult.FAILED)
             return
         }
 
+        trace.markCaptureStarted()
         captureExecutor.execute {
             val frameResult = coordinator.pollCleanFrame(
                 minTimestampNanos = minTimestampNanos,
@@ -416,22 +448,33 @@ class FloatingTranslatorService : Service() {
             handler.post {
                 // Immediately restore overlay visibility after clean-frame poll finishes
                 overlayView?.visibility = View.VISIBLE
+                trace.markCaptureFinished(
+                    frameTimestampNanos = frameResult.timestampNanos,
+                    droppedFrameCount = frameResult.droppedCount.toLong()
+                )
 
                 val cropped = frameResult.value
                 if (gen != activeGeneration) {
                     cropped?.recycle()
+                    trace.finish(ScanResult.CANCELLED.name, reason = "stale_after_capture")
                     return@post
                 }
 
                 when (frameResult.outcome) {
                     FrameOutcome.ACQUIRED -> {
                         if (cropped == null) {
+                            trace.finish(ScanResult.FAILED.name, reason = "null_bitmap", isError = true)
                             finishScan(gen, ScanResult.FAILED)
                             return@post
                         }
                         val sizeCheck = rotationGuard.onFrameDimensions(cropped.width, cropped.height)
                         if (sizeCheck != ResizeCheckResult.READY) {
                             cropped.recycle()
+                            trace.finish(
+                                ScanResult.FAILED.name,
+                                reason = "resize_$sizeCheck",
+                                isError = sizeCheck == ResizeCheckResult.REQUIRES_RESTART
+                            )
                             finishScan(gen, ScanResult.FAILED)
                             if (sizeCheck == ResizeCheckResult.REQUIRES_RESTART) {
                                 notifyRestartRequired()
@@ -444,14 +487,16 @@ class FloatingTranslatorService : Service() {
                             }
                             return@post
                         }
-                        processCapturedBitmap(gen, cropped)
+                        processCapturedBitmap(gen, cropped, trace)
                     }
                     FrameOutcome.CANCELLED -> {
                         cropped?.recycle()
+                        trace.finish(ScanResult.CANCELLED.name, reason = "capture_cancelled")
                         finishScan(gen, ScanResult.CANCELLED)
                     }
                     FrameOutcome.TIMEOUT -> {
                         cropped?.recycle()
+                        trace.finish(ScanResult.TIMEOUT.name, reason = "clean_frame_timeout")
                         finishScan(gen, ScanResult.TIMEOUT)
                         Log.w(TAG_FRAME, "clean_frame_timeout dropped=${frameResult.droppedCount}")
                         android.widget.Toast.makeText(
@@ -462,6 +507,11 @@ class FloatingTranslatorService : Service() {
                     }
                     FrameOutcome.ERROR -> {
                         cropped?.recycle()
+                        trace.finish(
+                            ScanResult.FAILED.name,
+                            reason = frameResult.errorMessage ?: "clean_frame_error",
+                            isError = true
+                        )
                         finishScan(gen, ScanResult.FAILED)
                         Log.e(TAG_FRAME, "clean_frame_error: ${frameResult.errorMessage}")
                     }
@@ -470,22 +520,25 @@ class FloatingTranslatorService : Service() {
         }
     }
 
-    private fun processCapturedBitmap(gen: Long, cropped: Bitmap) {
+    private fun processCapturedBitmap(gen: Long, cropped: Bitmap, trace: ScanTrace) {
         try {
             // Lightweight signature check to avoid re-running OCR on identical static frames
             val sig = computeQuickSignature(cropped)
             if (sig == lastSignature) {
                 cropped.recycle()
+                trace.finish(ScanResult.EMPTY.name, reason = "identical_frame_signature")
                 finishScan(gen, ScanResult.EMPTY)
                 return
             }
             lastSignature = sig
 
+            trace.markOcrStarted()
             val input = InputImage.fromBitmap(cropped, 0)
             recognizer.process(input)
                 .addOnSuccessListener { visionText ->
                     if (gen != activeGeneration) {
                         cropped.recycle()
+                        trace.finish(ScanResult.CANCELLED.name, reason = "stale_after_ocr")
                         return@addOnSuccessListener
                     }
 
@@ -502,6 +555,7 @@ class FloatingTranslatorService : Service() {
                     }
 
                     // Filter out numbers, timers (00:18), ratios (50/100), stats, bubble region, and optional debug ROI
+                    val rawCount = visionText.textBlocks.size
                     var roiFilteredCount = 0
                     val filteredOcrBlocks = visionText.textBlocks.mapNotNull { block ->
                         val box = block.boundingBox ?: return@mapNotNull null
@@ -546,10 +600,16 @@ class FloatingTranslatorService : Service() {
                         screenHeight = cropped.height
                     )
                     val blocks = overlapResult.blocks
+                    trace.markOcrFinished(
+                        beforeFilter = rawCount,
+                        filtered = (rawCount - blocks.size).coerceAtLeast(0),
+                        remaining = blocks.size
+                    )
                     if (blocks.isEmpty()) {
                         lastRenderedSignature = ""
                         overlayView?.clear()
                         cropped.recycle()
+                        trace.finish(ScanResult.EMPTY.name, reason = "no_valid_ocr_blocks")
                         finishScan(gen, ScanResult.EMPTY)
                         return@addOnSuccessListener
                     }
@@ -561,10 +621,12 @@ class FloatingTranslatorService : Service() {
                     }
                     if (renderedSig == lastRenderedSignature) {
                         cropped.recycle()
+                        trace.finish(ScanResult.EMPTY.name, reason = "unchanged_ocr_signature")
                         finishScan(gen, ScanResult.EMPTY)
                         return@addOnSuccessListener
                     }
 
+                    trace.markTranslateStarted()
                     val results = mutableListOf<TranslatedBlock>()
                     val activeEntries = mutableListOf<ActiveOverlayBlock>()
                     var remaining = blocks.size
@@ -575,6 +637,7 @@ class FloatingTranslatorService : Service() {
 
                     fun finishIfReady() {
                         if (remaining == 0) {
+                            trace.markTranslateFinished()
                             if (gen == activeGeneration) {
                                 translationFallbackPolicy.logScanSummary(
                                     generation = gen,
@@ -586,15 +649,21 @@ class FloatingTranslatorService : Service() {
                                 if (results.isEmpty()) {
                                     lastRenderedSignature = ""
                                     overlayView?.clear()
+                                    trace.finish(ScanResult.FAILED.name, reason = "all_translations_omitted", isError = true)
                                     finishScan(gen, ScanResult.FAILED)
                                 } else {
+                                    trace.markRenderStarted()
                                     lastRenderedSignature = renderedSig
                                     overlayView?.updateBlocks(results)
+                                    trace.markRenderFinished(results.size)
                                     val applied = finishScan(gen, ScanResult.SUCCESS, results.size)
+                                    trace.finish(ScanResult.SUCCESS.name)
                                     if (applied && stateMachine.state == OverlayState.SHOWING) {
                                         startBorderMonitor(activeEntries)
                                     }
                                 }
+                            } else {
+                                trace.finish(ScanResult.CANCELLED.name, reason = "stale_after_translate")
                             }
                             if (!cropped.isRecycled) {
                                 cropped.recycle()
@@ -616,7 +685,7 @@ class FloatingTranslatorService : Service() {
                                 BorderSampler.rgbToLuma(Color.red(c), Color.green(c), Color.blue(c))
                             }
                         } catch (t: Throwable) {
-                            Log.e(TAG_BORDER, "baseline_error: ${t.message}")
+                            observability.logError("border_baseline_error", "msg=${t.message}")
                             null
                         }
                         val blockId = "b${gen}_$index"
@@ -702,12 +771,22 @@ class FloatingTranslatorService : Service() {
                         }
                     }
                 }
-                .addOnFailureListener {
+                .addOnFailureListener { err ->
                     cropped.recycle()
+                    trace.finish(
+                        ScanResult.FAILED.name,
+                        reason = err.message ?: "ocr_failed",
+                        isError = true
+                    )
                     finishScan(gen, ScanResult.FAILED)
                 }
-        } catch (_: Exception) {
+        } catch (t: Exception) {
             if (!cropped.isRecycled) cropped.recycle()
+            trace.finish(
+                ScanResult.FAILED.name,
+                reason = t.message ?: t::class.java.simpleName,
+                isError = true
+            )
             finishScan(gen, ScanResult.FAILED)
         }
     }
@@ -901,6 +980,7 @@ class FloatingTranslatorService : Service() {
 
     private fun handleBorderSamplerError(reason: String) {
         Log.e(TAG_BORDER, "monitor_error clearing all blocks: $reason")
+        observability.logError("border_sampler_error", "reason=${reason.replace(' ', '_')}")
         stopBorderMonitor()
         lastRenderedSignature = ""
         overlayView?.clear()
@@ -1119,6 +1199,7 @@ class FloatingTranslatorService : Service() {
 
     private fun notifyRestartRequired() {
         Log.e(TAG_ROTATION, "restart_required: ${RotationResizeGuard.RESTART_REQUIRED_MESSAGE}")
+        observability.logError("rotation_restart_required", "expected=${rotationGuard.expectedWidth}x${rotationGuard.expectedHeight}")
         android.widget.Toast.makeText(
             this,
             RotationResizeGuard.RESTART_REQUIRED_MESSAGE,
