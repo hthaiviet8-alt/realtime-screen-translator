@@ -5,8 +5,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -38,6 +40,10 @@ import com.google.mlkit.nl.translate.TranslatorOptions
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.translator.border.BorderEvidenceState
+import com.translator.border.BorderSample
+import com.translator.border.BorderSampler
+import com.translator.border.BoxBounds
 import com.translator.frame.FrameCoordinator
 import com.translator.frame.FrameOutcome
 import com.translator.frame.ImageReaderFrameSource
@@ -78,7 +84,36 @@ class FloatingTranslatorService : Service() {
     private var lastRenderedSignature = ""
     private val translationCache = LinkedHashMap<String, String>(256, 0.75f, true)
 
+    private data class ActiveOverlayBlock(
+        val id: String,
+        val translated: TranslatedBlock,
+        val bounds: BoxBounds,
+        val baseline: BorderSample
+    )
+
+    private val borderSampler = BorderSampler(
+        logger = { event, details -> Log.d(TAG_BORDER, "$event $details") }
+    )
+    private var activeBlocks: MutableList<ActiveOverlayBlock> = mutableListOf()
+    private var borderMonitorRunning = false
+    private var borderMonitorGeneration = 0L
+    private val borderCheckRunnable = object : Runnable {
+        override fun run() {
+            runBorderCheckTick(borderMonitorGeneration)
+        }
+    }
+    private var screenOffReceiverRegistered = false
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                Log.d(TAG_BORDER, "monitor_stop reason=ACTION_SCREEN_OFF")
+                stopBorderMonitor()
+            }
+        }
+    }
+
     private fun triggerSingleScan() {
+        stopBorderMonitor()
         val gen = ++scanGeneration
         isProcessing = true
         lastSignature = 0L
@@ -108,7 +143,9 @@ class FloatingTranslatorService : Service() {
         private const val CHANNEL_ID = "realtime_translator_channel"
         private const val NOTIFICATION_ID = 1001
         private const val TAG_FRAME = "FrameCoordinator"
+        private const val TAG_BORDER = "BorderSampler"
         private const val CLEAN_FRAME_TIMEOUT_MS = 350L
+        private const val BORDER_POLL_INTERVAL_MS = 500L
     }
 
     override fun onCreate() {
@@ -116,6 +153,8 @@ class FloatingTranslatorService : Service() {
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         createNotificationChannel()
         initTranslator()
+        registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        screenOffReceiverRegistered = true
     }
 
     private fun initTranslator() {
@@ -205,6 +244,8 @@ class FloatingTranslatorService : Service() {
     private fun setupVirtualDisplay(mp: MediaProjection) {
         mp.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
+                Log.d(TAG_BORDER, "monitor_stop reason=MediaProjection.onStop")
+                stopBorderMonitor()
                 stopSelf()
             }
         }, handler)
@@ -369,6 +410,7 @@ class FloatingTranslatorService : Service() {
                     }
 
                     val results = mutableListOf<TranslatedBlock>()
+                    val activeEntries = mutableListOf<ActiveOverlayBlock>()
                     var remaining = blocks.size
                     val client = translator
 
@@ -377,21 +419,42 @@ class FloatingTranslatorService : Service() {
                             if (gen == scanGeneration) {
                                 lastRenderedSignature = renderedSig
                                 overlayView?.updateBlocks(results)
+                                startBorderMonitor(activeEntries)
                                 isProcessing = false
                             }
                             cropped.recycle()
                         }
                     }
 
-                    for (block in blocks) {
-                        val rect = RectF(block.boundingBox!!)
+                    for ((index, block) in blocks.withIndex()) {
+                        val box = block.boundingBox!!
+                        val rect = RectF(box)
+                        val boxBounds = BoxBounds(box.left, box.top, box.right, box.bottom)
+                        val baseline = try {
+                            borderSampler.sample(cropped.width, cropped.height, boxBounds) { x, y ->
+                                val c = cropped.getPixel(x, y)
+                                BorderSampler.rgbToLuma(Color.red(c), Color.green(c), Color.blue(c))
+                            }
+                        } catch (t: Throwable) {
+                            Log.e(TAG_BORDER, "baseline_error: ${t.message}")
+                            null
+                        }
+                        val blockId = "b${gen}_$index"
                         val lum = sampleLuminance(cropped, rect)
                         val rawText = block.text.replace("\n", " ").trim()
                         val cacheKey = "en|vi|mlkit|${rawText.lowercase()}"
                         val cached = translationCache[cacheKey]
 
+                        fun recordBlock(translatedText: String) {
+                            val tb = TranslatedBlock(translatedText, rect, lum)
+                            results.add(tb)
+                            if (baseline != null) {
+                                activeEntries.add(ActiveOverlayBlock(blockId, tb, boxBounds, baseline))
+                            }
+                        }
+
                         if (cached != null) {
-                            results.add(TranslatedBlock(cached, rect, lum))
+                            recordBlock(cached)
                             remaining--
                             finishIfReady()
                         } else if (client != null && translatorReady) {
@@ -402,17 +465,17 @@ class FloatingTranslatorService : Service() {
                                         val first = translationCache.keys.firstOrNull()
                                         if (first != null) translationCache.remove(first)
                                     }
-                                    results.add(TranslatedBlock(translated, rect, lum))
+                                    recordBlock(translated)
                                 }
                                 .addOnFailureListener {
-                                    results.add(TranslatedBlock(rawText, rect, lum))
+                                    recordBlock(rawText)
                                 }
                                 .addOnCompleteListener {
                                     remaining--
                                     finishIfReady()
                                 }
                         } else {
-                            results.add(TranslatedBlock("Đang tải gói dịch... $rawText", rect, lum))
+                            recordBlock("Đang tải gói dịch... $rawText")
                             remaining--
                             finishIfReady()
                         }
@@ -554,13 +617,132 @@ class FloatingTranslatorService : Service() {
             triggerSingleScan()
         } else {
             // Invalidate any in-flight OCR/translation callback immediately
+            stopBorderMonitor()
             scanGeneration++
             isProcessing = false
             lastRenderedSignature = ""
-            bubble.text = "Dịch"
-            bubble.alpha = 0.48f
-            bg?.setColor(Color.argb(145, 25, 118, 210))
+            resetBubbleToIdle()
             overlayView?.clear()
+        }
+    }
+
+    private fun resetBubbleToIdle() {
+        isTranslating = false
+        val tv = bubbleView as? TextView ?: return
+        tv.text = "Dịch"
+        tv.alpha = 0.48f
+        (tv.background as? GradientDrawable)?.setColor(Color.argb(145, 25, 118, 210))
+    }
+
+    private fun startBorderMonitor(entries: List<ActiveOverlayBlock>) {
+        stopBorderMonitor()
+        if (entries.isEmpty()) return
+        activeBlocks = entries.toMutableList()
+        borderSampler.reset()
+        borderMonitorRunning = true
+        val monitorGen = borderMonitorGeneration
+        Log.d(TAG_BORDER, "monitor_start gen=$monitorGen blocks=${activeBlocks.size}")
+        handler.postDelayed(borderCheckRunnable, BORDER_POLL_INTERVAL_MS)
+    }
+
+    private fun stopBorderMonitor() {
+        borderMonitorRunning = false
+        borderMonitorGeneration++
+        handler.removeCallbacks(borderCheckRunnable)
+        activeBlocks.clear()
+        borderSampler.reset()
+    }
+
+    private fun handleBorderSamplerError(reason: String) {
+        Log.e(TAG_BORDER, "monitor_error clearing all blocks: $reason")
+        stopBorderMonitor()
+        lastRenderedSignature = ""
+        overlayView?.clear()
+        resetBubbleToIdle()
+        android.widget.Toast.makeText(
+            this,
+            "Lỗi kiểm tra nền ($reason) — đã xóa overlay",
+            android.widget.Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun runBorderCheckTick(monitorGen: Long) {
+        if (!borderMonitorRunning || monitorGen != borderMonitorGeneration) return
+        if (activeBlocks.isEmpty()) {
+            Log.d(TAG_BORDER, "monitor_stop reason=no_active_blocks")
+            stopBorderMonitor()
+            return
+        }
+        val coordinator = frameCoordinator ?: run {
+            handleBorderSamplerError("frameCoordinator=null")
+            return
+        }
+        val snapshot = activeBlocks.map { it.id to it.bounds }
+
+        captureExecutor.execute {
+            val result = coordinator.withLatestFrame(
+                isCancelled = { !borderMonitorRunning || monitorGen != borderMonitorGeneration }
+            ) { frame ->
+                snapshot.map { (id, bounds) ->
+                    id to borderSampler.sampleFromFrame(frame, bounds)
+                }
+            }
+
+            handler.post {
+                if (!borderMonitorRunning || monitorGen != borderMonitorGeneration) return@post
+
+                when (result.outcome) {
+                    FrameOutcome.CANCELLED -> return@post
+                    FrameOutcome.ERROR -> {
+                        handleBorderSamplerError(result.errorMessage ?: "frame_error")
+                        return@post
+                    }
+                    FrameOutcome.TIMEOUT -> {
+                        // No new frame emitted (static screen) — keep blocks and poll again later.
+                        handler.postDelayed(borderCheckRunnable, BORDER_POLL_INTERVAL_MS)
+                        return@post
+                    }
+                    FrameOutcome.ACQUIRED -> {
+                        val samplesById = result.value?.toMap() ?: run {
+                            handleBorderSamplerError("empty_samples")
+                            return@post
+                        }
+                        var removedAny = false
+                        val iterator = activeBlocks.iterator()
+                        while (iterator.hasNext()) {
+                            val block = iterator.next()
+                            val currentSample = samplesById[block.id] ?: continue
+                            val check = try {
+                                borderSampler.evaluate(block.id, block.baseline, currentSample)
+                            } catch (t: Throwable) {
+                                handleBorderSamplerError(t.message ?: t::class.java.simpleName)
+                                return@post
+                            }
+                            if (check.state == BorderEvidenceState.INVALID) {
+                                iterator.remove()
+                                removedAny = true
+                            }
+                        }
+
+                        if (removedAny) {
+                            if (activeBlocks.isEmpty()) {
+                                Log.d(TAG_BORDER, "monitor_stop reason=all_blocks_invalid")
+                                stopBorderMonitor()
+                                lastRenderedSignature = ""
+                                overlayView?.clear()
+                                resetBubbleToIdle()
+                                return@post
+                            } else {
+                                overlayView?.updateBlocks(activeBlocks.map { it.translated })
+                            }
+                        }
+
+                        if (borderMonitorRunning && monitorGen == borderMonitorGeneration) {
+                            handler.postDelayed(borderCheckRunnable, BORDER_POLL_INTERVAL_MS)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -601,6 +783,14 @@ class FloatingTranslatorService : Service() {
 
     override fun onDestroy() {
         isTranslating = false
+        stopBorderMonitor()
+        if (screenOffReceiverRegistered) {
+            try {
+                unregisterReceiver(screenOffReceiver)
+            } catch (_: IllegalArgumentException) {
+            }
+            screenOffReceiverRegistered = false
+        }
         scanGeneration++
         isProcessing = false
         handler.removeCallbacksAndMessages(null)
