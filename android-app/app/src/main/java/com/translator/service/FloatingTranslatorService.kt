@@ -48,6 +48,8 @@ import com.translator.border.BorderEvidenceState
 import com.translator.border.BorderSample
 import com.translator.border.BorderSampler
 import com.translator.border.BoxBounds
+import com.translator.border.MonitorEvent
+import com.translator.border.MonitorStopPolicy
 import com.translator.frame.FrameCoordinator
 import com.translator.frame.FrameOutcome
 import com.translator.frame.ImageReaderFrameSource
@@ -58,6 +60,7 @@ import com.translator.observability.ScanObservability
 import com.translator.observability.ScanTrace
 import com.translator.ocr.BlockOverlapResolver
 import com.translator.ocr.OcrBlock
+import com.translator.ocr.OcrNoiseFilter
 import com.translator.overlay.TranslatedBlock
 import com.translator.overlay.TransparentOverlayView
 import com.translator.roi.DebugRoiFilter
@@ -116,6 +119,7 @@ class FloatingTranslatorService : Service() {
     private val overlapResolver = BlockOverlapResolver(
         logger = { event, details -> Log.d(TAG_OVERLAP, "$event $details") }
     )
+    private val ocrNoiseFilter = OcrNoiseFilter()
     private val debugRoiFilter = DebugRoiFilter(
         logger = { event, details -> Log.i(TAG_ROI, "$event $details") }
     )
@@ -142,7 +146,9 @@ class FloatingTranslatorService : Service() {
     private var screenOffReceiverRegistered = false
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF &&
+                MonitorStopPolicy.shouldStop(MonitorEvent.ACTION_SCREEN_OFF)
+            ) {
                 Log.d(TAG_BORDER, "monitor_stop reason=ACTION_SCREEN_OFF")
                 stopBorderMonitor()
                 resetState(ResetReason.SCREEN_OFF)
@@ -543,14 +549,14 @@ class FloatingTranslatorService : Service() {
                     }
 
                     // Exclude floating bubble by screen coordinates instead of matching its label text
-                    val bubbleRect = bubbleView?.let { bv ->
+                    val bubbleBounds = bubbleView?.let { bv ->
                         val loc = IntArray(2)
                         bv.getLocationOnScreen(loc)
-                        RectF(
-                            loc[0].toFloat(),
-                            loc[1].toFloat(),
-                            (loc[0] + bv.width).toFloat(),
-                            (loc[1] + bv.height).toFloat()
+                        BoxBounds(
+                            loc[0],
+                            loc[1],
+                            loc[0] + bv.width,
+                            loc[1] + bv.height
                         )
                     }
 
@@ -559,19 +565,12 @@ class FloatingTranslatorService : Service() {
                     var roiFilteredCount = 0
                     val filteredOcrBlocks = visionText.textBlocks.mapNotNull { block ->
                         val box = block.boundingBox ?: return@mapNotNull null
-                        if (bubbleRect != null && RectF.intersects(bubbleRect, RectF(box))) {
+                        val boxBounds = BoxBounds(box.left, box.top, box.right, box.bottom)
+                        if (!ocrNoiseFilter.shouldKeep(block.text, boxBounds, bubbleBounds)) {
                             return@mapNotNull null
                         }
-                        val t = block.text.replace("\n", " ").trim()
-                        val letters = t.count { it.isLetter() }
-                        val digits = t.count { it.isDigit() }
-                        val hasTimerOrRatio = t.contains(":") || t.contains("/")
-                        val valid = letters >= 4 &&
-                            digits <= letters / 2 &&
-                            !(hasTimerOrRatio && digits >= 2)
-                        if (!valid) return@mapNotNull null
+                        val t = ocrNoiseFilter.normalizeText(block.text)
 
-                        val boxBounds = BoxBounds(box.left, box.top, box.right, box.bottom)
                         if (!debugRoiFilter.allowsBlock(boxBounds, cropped.width, cropped.height)) {
                             roiFilteredCount++
                             return@mapNotNull null
@@ -994,7 +993,7 @@ class FloatingTranslatorService : Service() {
 
     private fun runBorderCheckTick(monitorGen: Long) {
         if (!borderMonitorRunning || monitorGen != borderMonitorGeneration) return
-        if (activeBlocks.isEmpty()) {
+        if (!MonitorStopPolicy.shouldKeepRunning(activeBlocks.size)) {
             Log.d(TAG_BORDER, "monitor_stop reason=no_active_blocks")
             stopBorderMonitor()
             return
