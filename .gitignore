@@ -17,3 +17,10 @@ local.properties
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Local replay test datasets (debug only — may contain personal/copyrighted frames)
+replay-dataset/
+android-app/replay-dataset/
+*.replay.tsv
+*.replay.json
+

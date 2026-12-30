@@ -14,7 +14,8 @@ import android.view.View
 data class TranslatedBlock(
     val text: String,
     val bounds: RectF,
-    val bgLuminance: Int // 0..255
+    val bgLuminance: Int, // 0..255
+    val isFallback: Boolean = false
 )
 
 /**
@@ -25,6 +26,7 @@ data class TranslatedBlock(
 class TransparentOverlayView(context: Context) : View(context) {
 
     private var blocks: List<TranslatedBlock> = emptyList()
+    private var debugRoiRect: RectF? = null
 
     private val strokePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -38,8 +40,21 @@ class TransparentOverlayView(context: Context) : View(context) {
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
     }
 
+    // Debug-only stroke indicator for G1.6 ROI mode (no fill/background color).
+    private val debugRoiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        color = Color.argb(160, 0, 229, 255)
+        pathEffect = android.graphics.DashPathEffect(floatArrayOf(18f, 12f), 0f)
+    }
+
     fun updateBlocks(newBlocks: List<TranslatedBlock>) {
         blocks = newBlocks
+        postInvalidate()
+    }
+
+    fun setDebugRoiBounds(rect: RectF?) {
+        debugRoiRect = rect
         postInvalidate()
     }
 
@@ -51,6 +66,9 @@ class TransparentOverlayView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         // Intentionally NO canvas background color drawn.
+        debugRoiRect?.let { roi ->
+            canvas.drawRect(roi, debugRoiPaint)
+        }
         for (block in blocks) {
             val boxWidth = block.bounds.width().toInt().coerceAtLeast(200)
                 .coerceAtMost((width - block.bounds.left.toInt() - 12).coerceAtLeast(200))
@@ -63,8 +81,11 @@ class TransparentOverlayView(context: Context) : View(context) {
             fillPaint.textSize = estFontSize
 
             val isLightBg = block.bgLuminance > 135
+            val alpha = if (block.isFallback) 180 else 255
             fillPaint.color = if (isLightBg) Color.parseColor("#111111") else Color.WHITE
             strokePaint.color = if (isLightBg) Color.WHITE else Color.BLACK
+            fillPaint.alpha = alpha
+            strokePaint.alpha = alpha
 
             val strokeLayout = StaticLayout.Builder
                 .obtain(block.text, 0, block.text.length, strokePaint, boxWidth)
