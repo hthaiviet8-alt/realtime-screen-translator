@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -28,8 +29,10 @@ import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.TextView
 import com.google.mlkit.common.model.DownloadConditions
@@ -53,6 +56,7 @@ import com.translator.ocr.BlockOverlapResolver
 import com.translator.ocr.OcrBlock
 import com.translator.overlay.TranslatedBlock
 import com.translator.overlay.TransparentOverlayView
+import com.translator.roi.DebugRoiFilter
 import com.translator.spike.SpikeG10Probe
 import com.translator.state.BubbleUiAction
 import com.translator.state.OverlayState
@@ -104,6 +108,9 @@ class FloatingTranslatorService : Service() {
     )
     private val overlapResolver = BlockOverlapResolver(
         logger = { event, details -> Log.d(TAG_OVERLAP, "$event $details") }
+    )
+    private val debugRoiFilter = DebugRoiFilter(
+        logger = { event, details -> Log.i(TAG_ROI, "$event $details") }
     )
     private val rotationGuard = RotationResizeGuard()
     private var resizeVerifyGeneration = 0L
@@ -208,13 +215,16 @@ class FloatingTranslatorService : Service() {
     companion object {
         const val ACTION_START = "com.translator.ACTION_START"
         const val ACTION_STOP = "com.translator.ACTION_STOP"
+        const val ACTION_TOGGLE_ROI_DEBUG = "com.translator.ACTION_TOGGLE_ROI_DEBUG"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         private const val CHANNEL_ID = "realtime_translator_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val REQUEST_TOGGLE_ROI = 2001
         private const val TAG_FRAME = "FrameCoordinator"
         private const val TAG_BORDER = "BorderSampler"
         private const val TAG_OVERLAP = "BlockOverlap"
+        private const val TAG_ROI = "DebugRoi"
         private const val TAG_ROTATION = "RotationGuard"
         private const val CLEAN_FRAME_TIMEOUT_MS = 350L
         private const val BORDER_POLL_INTERVAL_MS = 500L
@@ -250,6 +260,10 @@ class FloatingTranslatorService : Service() {
         }
         if (intent?.action == SpikeG10Probe.ACTION_SPIKE_TEST_SECOND_VD) {
             SpikeG10Probe.testSecondVirtualDisplay(mediaProjection, windowManager, handler)
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_TOGGLE_ROI_DEBUG) {
+            toggleRoiDebug("notification_action")
             return START_STICKY
         }
 
@@ -473,7 +487,8 @@ class FloatingTranslatorService : Service() {
                         )
                     }
 
-                    // Filter out numbers, timers (00:18), ratios (50/100), stats, and bubble region
+                    // Filter out numbers, timers (00:18), ratios (50/100), stats, bubble region, and optional debug ROI
+                    var roiFilteredCount = 0
                     val filteredOcrBlocks = visionText.textBlocks.mapNotNull { block ->
                         val box = block.boundingBox ?: return@mapNotNull null
                         if (bubbleRect != null && RectF.intersects(bubbleRect, RectF(box))) {
@@ -488,6 +503,12 @@ class FloatingTranslatorService : Service() {
                             !(hasTimerOrRatio && digits >= 2)
                         if (!valid) return@mapNotNull null
 
+                        val boxBounds = BoxBounds(box.left, box.top, box.right, box.bottom)
+                        if (!debugRoiFilter.allowsBlock(boxBounds, cropped.width, cropped.height)) {
+                            roiFilteredCount++
+                            return@mapNotNull null
+                        }
+
                         val avgConfidence = if (block.lines.isNotEmpty()) {
                             block.lines.map { it.confidence }.average().toFloat()
                         } else {
@@ -496,11 +517,15 @@ class FloatingTranslatorService : Service() {
                         val isVertical = block.lines.size == 1 && box.height() > box.width() * 1.5f
                         OcrBlock(
                             text = t,
-                            bounds = BoxBounds(box.left, box.top, box.right, box.bottom),
+                            bounds = boxBounds,
                             confidence = avgConfidence,
                             isVertical = isVertical
                         )
                     }
+                    Log.d(
+                        TAG_ROI,
+                        "scan_roi roi_debug=${debugRoiFilter.enabled} roi_filtered=$roiFilteredCount kept=${filteredOcrBlocks.size}"
+                    )
                     val overlapResult = overlapResolver.resolve(
                         filteredOcrBlocks,
                         screenWidth = cropped.width,
@@ -696,6 +721,15 @@ class FloatingTranslatorService : Service() {
         var touchX = 0f
         var touchY = 0f
         var moved = false
+        var longPressTriggered = false
+        val longPressTimeoutMs = ViewConfiguration.getLongPressTimeout().toLong()
+        val longPressRunnable = Runnable {
+            if (!moved) {
+                longPressTriggered = true
+                bubble.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                toggleRoiDebug("bubble_long_press")
+            }
+        }
 
         bubble.setOnTouchListener { _, event ->
             when (event.action) {
@@ -705,19 +739,30 @@ class FloatingTranslatorService : Service() {
                     touchX = event.rawX
                     touchY = event.rawY
                     moved = false
+                    longPressTriggered = false
+                    handler.removeCallbacks(longPressRunnable)
+                    handler.postDelayed(longPressRunnable, longPressTimeoutMs)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - touchX).toInt()
                     val dy = (event.rawY - touchY).toInt()
-                    if (abs(dx) > 10 || abs(dy) > 10) moved = true
+                    if (abs(dx) > 10 || abs(dy) > 10) {
+                        moved = true
+                        handler.removeCallbacks(longPressRunnable)
+                    }
                     params.x = startX + dx
                     params.y = startY + dy
                     windowManager.updateViewLayout(bubble, params)
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) onBubbleTapped()
+                    handler.removeCallbacks(longPressRunnable)
+                    if (!moved && !longPressTriggered) onBubbleTapped()
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    handler.removeCallbacks(longPressRunnable)
                     true
                 }
                 else -> false
@@ -726,6 +771,7 @@ class FloatingTranslatorService : Service() {
 
         windowManager.addView(bubble, params)
         bubbleView = bubble
+        refreshDebugRoiOverlay()
         renderBubbleState(stateMachine.state)
     }
 
@@ -907,11 +953,63 @@ class FloatingTranslatorService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
+        val toggleIntent = Intent(this, FloatingTranslatorService::class.java).apply {
+            action = ACTION_TOGGLE_ROI_DEBUG
+        }
+        val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val togglePendingIntent = PendingIntent.getService(
+            this,
+            REQUEST_TOGGLE_ROI,
+            toggleIntent,
+            pendingFlags
+        )
+        val roiActionLabel = if (debugRoiFilter.enabled) "ROI: BẬT" else "ROI: TẮT"
+        val toggleAction = Notification.Action.Builder(
+            android.R.drawable.ic_menu_crop,
+            roiActionLabel,
+            togglePendingIntent
+        ).build()
+        val modeHint = if (debugRoiFilter.enabled) {
+            "Đang bật ROI debug (vùng thoại dưới)."
+        } else {
+            "Chạm nút nổi để dịch; giữ lâu để bật/tắt ROI debug."
+        }
         return builder
             .setContentTitle("Realtime Translator đang chạy")
-            .setContentText("Chạm nút nổi trên màn hình để bật/tắt dịch.")
+            .setContentText(modeHint)
             .setSmallIcon(android.R.drawable.ic_menu_search)
+            .addAction(toggleAction)
             .build()
+    }
+
+    private fun toggleRoiDebug(source: String) {
+        val enabled = debugRoiFilter.toggle(source)
+        lastSignature = 0L
+        lastRenderedSignature = ""
+        refreshDebugRoiOverlay()
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(NOTIFICATION_ID, buildNotification())
+        val label = if (enabled) {
+            "ROI Debug: BẬT (vùng thoại dưới)"
+        } else {
+            "ROI Debug: TẮT (toàn màn hình)"
+        }
+        android.widget.Toast.makeText(this, label, android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    private fun refreshDebugRoiOverlay() {
+        val overlay = overlayView ?: return
+        if (!debugRoiFilter.enabled) {
+            overlay.setDebugRoiBounds(null)
+            return
+        }
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(metrics)
+        val px = debugRoiFilter.pixelBounds(metrics.widthPixels, metrics.heightPixels)
+        overlay.setDebugRoiBounds(
+            RectF(px.left.toFloat(), px.top.toFloat(), px.right.toFloat(), px.bottom.toFloat())
+        )
     }
 
     private fun notifyRestartRequired() {
@@ -999,6 +1097,7 @@ class FloatingTranslatorService : Service() {
         lastSignature = 0L
         lastRenderedSignature = ""
         overlayView?.clear()
+        refreshDebugRoiOverlay()
         resetState(ResetReason.ROTATION)
 
         val vd = virtualDisplay
