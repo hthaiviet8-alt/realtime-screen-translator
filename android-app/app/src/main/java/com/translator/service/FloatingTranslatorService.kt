@@ -638,6 +638,11 @@ class FloatingTranslatorService : Service() {
                         cropped.recycle()
                         trace.finish(ScanResult.EMPTY.name, reason = "no_valid_ocr_blocks")
                         finishScan(gen, ScanResult.EMPTY)
+                        android.widget.Toast.makeText(
+                            this,
+                            "Không tìm thấy chữ hợp lệ (raw=$rawCount, lọc=${rawCount - filteredOcrBlocks.size}, roi=$roiFilteredCount)",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
                         return@addOnSuccessListener
                     }
 
@@ -650,6 +655,11 @@ class FloatingTranslatorService : Service() {
                         cropped.recycle()
                         trace.finish(ScanResult.EMPTY.name, reason = "unchanged_ocr_signature")
                         finishScan(gen, ScanResult.EMPTY)
+                        android.widget.Toast.makeText(
+                            this,
+                            "Nội dung chữ không đổi",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
                         return@addOnSuccessListener
                     }
 
@@ -806,6 +816,11 @@ class FloatingTranslatorService : Service() {
                         isError = true
                     )
                     finishScan(gen, ScanResult.FAILED)
+                    android.widget.Toast.makeText(
+                        this,
+                        "Lỗi OCR: ${err.message ?: "unknown"}",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
                 }
         } catch (t: Exception) {
             if (!cropped.isRecycled) cropped.recycle()
@@ -815,6 +830,11 @@ class FloatingTranslatorService : Service() {
                 isError = true
             )
             finishScan(gen, ScanResult.FAILED)
+            android.widget.Toast.makeText(
+                this,
+                "Lỗi xử lý ảnh: ${t.message ?: t::class.java.simpleName}",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
