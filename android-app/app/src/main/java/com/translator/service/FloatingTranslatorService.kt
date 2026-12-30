@@ -431,26 +431,46 @@ class FloatingTranslatorService : Service() {
             overlayView?.visibility = View.VISIBLE
             trace.finish(ScanResult.FAILED.name, reason = "frame_coordinator_null", isError = true)
             finishScan(gen, ScanResult.FAILED)
+            android.widget.Toast.makeText(
+                this,
+                "Chưa có quyền chụp màn hình — hãy mở lại app và cấp quyền",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
             return
+        }
+
+        val bitmapExtractor: (com.translator.frame.CapturedFrame) -> Bitmap = { frame ->
+            val rowPadding = frame.rowStride - frame.pixelStride * frame.width
+            val bitmapWidth = frame.width + rowPadding / frame.pixelStride
+            val rawBitmap = Bitmap.createBitmap(bitmapWidth, frame.height, Bitmap.Config.ARGB_8888)
+            rawBitmap.copyPixelsFromBuffer(frame.buffer)
+            if (rowPadding > 0) {
+                Bitmap.createBitmap(rawBitmap, 0, 0, frame.width, frame.height).also {
+                    rawBitmap.recycle()
+                }
+            } else {
+                rawBitmap
+            }
         }
 
         trace.markCaptureStarted()
         captureExecutor.execute {
-            val frameResult = coordinator.pollCleanFrame(
+            var frameResult = coordinator.pollCleanFrame(
                 minTimestampNanos = minTimestampNanos,
                 timeoutMs = CLEAN_FRAME_TIMEOUT_MS,
-                isCancelled = { gen != activeGeneration }
-            ) { frame ->
-                val rowPadding = frame.rowStride - frame.pixelStride * frame.width
-                val bitmapWidth = frame.width + rowPadding / frame.pixelStride
-                val rawBitmap = Bitmap.createBitmap(bitmapWidth, frame.height, Bitmap.Config.ARGB_8888)
-                rawBitmap.copyPixelsFromBuffer(frame.buffer)
-                if (rowPadding > 0) {
-                    Bitmap.createBitmap(rawBitmap, 0, 0, frame.width, frame.height).also {
-                        rawBitmap.recycle()
-                    }
-                } else {
-                    rawBitmap
+                isCancelled = { gen != activeGeneration },
+                extractor = bitmapExtractor
+            )
+            // Fallback: on static screens or devices whose Image.timestamp clock differs from
+            // elapsedRealtimeNanos(), read the latest available frame (overlay is already INVISIBLE).
+            if (frameResult.outcome == FrameOutcome.TIMEOUT && gen == activeGeneration) {
+                Log.w(TAG_FRAME, "clean_frame_timeout dropped=${frameResult.droppedCount}, falling back to latest frame")
+                val fallbackResult = coordinator.withLatestFrame(
+                    isCancelled = { gen != activeGeneration },
+                    extractor = bitmapExtractor
+                )
+                if (fallbackResult.outcome == FrameOutcome.ACQUIRED) {
+                    frameResult = fallbackResult.copy(droppedCount = frameResult.droppedCount)
                 }
             }
 
@@ -523,6 +543,11 @@ class FloatingTranslatorService : Service() {
                         )
                         finishScan(gen, ScanResult.FAILED)
                         Log.e(TAG_FRAME, "clean_frame_error: ${frameResult.errorMessage}")
+                        android.widget.Toast.makeText(
+                            this,
+                            "Lỗi chụp màn hình: ${frameResult.errorMessage ?: "unknown"}",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
             }
