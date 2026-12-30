@@ -22,7 +22,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -36,9 +38,13 @@ import com.google.mlkit.nl.translate.TranslatorOptions
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.translator.frame.FrameCoordinator
+import com.translator.frame.FrameOutcome
+import com.translator.frame.ImageReaderFrameSource
 import com.translator.overlay.TranslatedBlock
 import com.translator.overlay.TransparentOverlayView
 import com.translator.spike.SpikeG10Probe
+import java.util.concurrent.Executors
 import kotlin.math.abs
 
 /**
@@ -53,6 +59,11 @@ class FloatingTranslatorService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var frameCoordinator: FrameCoordinator? = null
+    private val captureExecutor = Executors.newSingleThreadExecutor()
+
+    // Single clock source for clean-frame gate (verify against vivo SpikeG10 logs in G1.0)
+    private val gateClockNanos: () -> Long = { SystemClock.elapsedRealtimeNanos() }
 
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private var translator: Translator? = null
@@ -61,6 +72,7 @@ class FloatingTranslatorService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var isTranslating = false
     private var isProcessing = false
+    @Volatile
     private var scanGeneration = 0L
     private var lastSignature = 0L
     private var lastRenderedSignature = ""
@@ -75,16 +87,16 @@ class FloatingTranslatorService : Service() {
         overlay?.clear()
         if (overlay != null) {
             overlay.visibility = View.INVISIBLE
-            // Wait 2 compositor frames instead of a hardcoded 90ms delay
+            // Wait 2 compositor frames, then record clean-frame gate timestamp
             overlay.postOnAnimation {
                 overlay.postOnAnimation {
                     if (gen == scanGeneration) {
-                        captureAndTranslate(gen)
+                        captureAndTranslate(gen, gateClockNanos())
                     }
                 }
             }
         } else {
-            captureAndTranslate(gen)
+            captureAndTranslate(gen, gateClockNanos())
         }
     }
 
@@ -95,6 +107,8 @@ class FloatingTranslatorService : Service() {
         const val EXTRA_RESULT_DATA = "result_data"
         private const val CHANNEL_ID = "realtime_translator_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val TAG_FRAME = "FrameCoordinator"
+        private const val CLEAN_FRAME_TIMEOUT_MS = 350L
     }
 
     override fun onCreate() {
@@ -204,6 +218,13 @@ class FloatingTranslatorService : Service() {
 
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
+        frameCoordinator = FrameCoordinator(
+            source = ImageReaderFrameSource(
+                imageReader = reader,
+                onImageAcquired = { img -> SpikeG10Probe.logFrame(img, windowManager) }
+            ),
+            logger = { event, details -> Log.d(TAG_FRAME, "$event $details") }
+        )
         virtualDisplay = mp.createVirtualDisplay(
             "ScreenTranslatorDisplay",
             width,
@@ -216,61 +237,75 @@ class FloatingTranslatorService : Service() {
         )
     }
 
-    private fun captureAndTranslate(gen: Long) {
-        val reader = imageReader ?: run {
+    private fun captureAndTranslate(gen: Long, minTimestampNanos: Long) {
+        val coordinator = frameCoordinator ?: run {
             overlayView?.visibility = View.VISIBLE
             if (gen == scanGeneration) isProcessing = false
             return
         }
-        val image = try {
-            reader.acquireLatestImage()
-        } catch (_: Exception) {
-            null
-        }
-        // Immediately restore overlay visibility after the clean frame is captured
-        overlayView?.visibility = View.VISIBLE
 
-        if (image == null) {
-            isProcessing = false
-            return
-        }
+        captureExecutor.execute {
+            val frameResult = coordinator.pollCleanFrame(
+                minTimestampNanos = minTimestampNanos,
+                timeoutMs = CLEAN_FRAME_TIMEOUT_MS,
+                isCancelled = { gen != scanGeneration }
+            ) { frame ->
+                val rowPadding = frame.rowStride - frame.pixelStride * frame.width
+                val bitmapWidth = frame.width + rowPadding / frame.pixelStride
+                val rawBitmap = Bitmap.createBitmap(bitmapWidth, frame.height, Bitmap.Config.ARGB_8888)
+                rawBitmap.copyPixelsFromBuffer(frame.buffer)
+                if (rowPadding > 0) {
+                    Bitmap.createBitmap(rawBitmap, 0, 0, frame.width, frame.height).also {
+                        rawBitmap.recycle()
+                    }
+                } else {
+                    rawBitmap
+                }
+            }
 
-        val bitmap: Bitmap
-        val imageWidth = image.width
-        val imageHeight = image.height
-        val rowPadding: Int
+            handler.post {
+                // Immediately restore overlay visibility after clean-frame poll finishes
+                overlayView?.visibility = View.VISIBLE
 
-        try {
-            SpikeG10Probe.logFrame(image, windowManager)
-            val plane = image.planes[0]
-            val buffer = plane.buffer
-            buffer.rewind()
-            val pixelStride = plane.pixelStride
-            val rowStride = plane.rowStride
-            rowPadding = rowStride - pixelStride * imageWidth
-            bitmap = Bitmap.createBitmap(
-                imageWidth + rowPadding / pixelStride,
-                imageHeight,
-                Bitmap.Config.ARGB_8888
-            )
-            bitmap.copyPixelsFromBuffer(buffer)
-        } catch (_: Exception) {
-            isProcessing = false
-            return
-        } finally {
-            try {
-                image.close()
-            } catch (_: Exception) {
+                val cropped = frameResult.value
+                if (gen != scanGeneration) {
+                    cropped?.recycle()
+                    return@post
+                }
+
+                when (frameResult.outcome) {
+                    FrameOutcome.ACQUIRED -> {
+                        if (cropped == null) {
+                            isProcessing = false
+                            return@post
+                        }
+                        processCapturedBitmap(gen, cropped)
+                    }
+                    FrameOutcome.CANCELLED -> {
+                        cropped?.recycle()
+                    }
+                    FrameOutcome.TIMEOUT -> {
+                        cropped?.recycle()
+                        isProcessing = false
+                        Log.w(TAG_FRAME, "clean_frame_timeout dropped=${frameResult.droppedCount}")
+                        android.widget.Toast.makeText(
+                            this,
+                            "Không lấy được khung hình mới (timeout)",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    FrameOutcome.ERROR -> {
+                        cropped?.recycle()
+                        isProcessing = false
+                        Log.e(TAG_FRAME, "clean_frame_error: ${frameResult.errorMessage}")
+                    }
+                }
             }
         }
+    }
 
+    private fun processCapturedBitmap(gen: Long, cropped: Bitmap) {
         try {
-            val cropped = if (rowPadding > 0) {
-                Bitmap.createBitmap(bitmap, 0, 0, imageWidth, imageHeight).also {
-                    bitmap.recycle()
-                }
-            } else bitmap
-
             // Lightweight signature check to avoid re-running OCR on identical static frames
             val sig = computeQuickSignature(cropped)
             if (sig == lastSignature) {
@@ -388,8 +423,8 @@ class FloatingTranslatorService : Service() {
                     if (gen == scanGeneration) isProcessing = false
                 }
         } catch (_: Exception) {
-            try { image.close() } catch (_: Exception) {}
-            isProcessing = false
+            if (!cropped.isRecycled) cropped.recycle()
+            if (gen == scanGeneration) isProcessing = false
         }
     }
 
@@ -566,7 +601,15 @@ class FloatingTranslatorService : Service() {
 
     override fun onDestroy() {
         isTranslating = false
+        scanGeneration++
+        isProcessing = false
         handler.removeCallbacksAndMessages(null)
+        captureExecutor.shutdownNow()
+        frameCoordinator?.let { fc ->
+            val c = fc.snapshotCounters()
+            Log.d(TAG_FRAME, "onDestroy counters acquired=${c.acquired} closed=${c.closed} dropped=${c.dropped}")
+        }
+        frameCoordinator = null
         bubbleView?.let { windowManager.removeView(it) }
         overlayView?.let { windowManager.removeView(it) }
         bubbleView = null
