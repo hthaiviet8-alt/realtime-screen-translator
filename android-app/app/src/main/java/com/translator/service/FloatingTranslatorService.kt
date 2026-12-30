@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -37,6 +38,7 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.translator.overlay.TranslatedBlock
 import com.translator.overlay.TransparentOverlayView
+import com.translator.spike.SpikeG10Probe
 import kotlin.math.abs
 
 /**
@@ -119,6 +121,10 @@ class FloatingTranslatorService : Service() {
         if (intent?.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
+        }
+        if (intent?.action == SpikeG10Probe.ACTION_SPIKE_TEST_SECOND_VD) {
+            SpikeG10Probe.testSecondVirtualDisplay(mediaProjection, windowManager, handler)
+            return START_STICKY
         }
 
         val notification = buildNotification()
@@ -235,6 +241,7 @@ class FloatingTranslatorService : Service() {
         val rowPadding: Int
 
         try {
+            SpikeG10Probe.logFrame(image, windowManager)
             val plane = image.planes[0]
             val buffer = plane.buffer
             buffer.rewind()
@@ -550,6 +557,11 @@ class FloatingTranslatorService : Service() {
             .setContentText("Chạm nút nổi trên màn hình để bật/tắt dịch.")
             .setSmallIcon(android.R.drawable.ic_menu_search)
             .build()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        SpikeG10Probe.onConfigChangedProbe(newConfig, windowManager, virtualDisplay)
     }
 
     override fun onDestroy() {
