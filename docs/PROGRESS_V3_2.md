@@ -4,8 +4,8 @@ Tệp này đánh dấu vị trí dừng hiện tại của kế hoạch **Overl
 
 - **Nhánh làm việc:** `feat/v3-pkg1` (chưa merge vào `main`, chưa đụng Release `latest`)
 - **Tag rollback nền:** `pre-v3-pkg1` → `b499521`
-- **Điểm dừng hiện tại:** Đã hoàn thành **G1.0 → G1.8**
-- **Bước kế tiếp:** **G1.9 — Observability bản gọn** (log có cấu trúc: `session_id`, `scan_id`, `generation`, `frame_timestamp`, thời gian từng bước, `block_count`, `dropped_frame_count`, lý do hủy/lỗi)
+- **Điểm dừng hiện tại:** Đã hoàn thành **G1.0 → G1.12** (toàn bộ phần code, test JVM, replay harness và LeakCanary của Gói 1)
+- **Bước kế tiếp:** **G1.13 — Đo đạc & kiểm thử thực tế trên vivo OriginOS** (gồm điền bảng kết quả spike **G1.0** trong `docs/G1_0_SPIKE.md`)
 
 ---
 
@@ -23,8 +23,12 @@ Tệp này đánh dấu vị trí dừng hiện tại của kế hoạch **Overl
 | **G1.6** | `c1cfe3f` | `DebugRoiFilter.kt` (thuần JVM, vùng chuẩn hóa `(0.05, 0.45, 0.95, 0.95)`, thích ứng dọc/ngang) + bật/tắt ngay trong phiên chơi tại `FloatingTranslatorService.kt` (**giữ lâu nút nổi** có rung haptic & **action `ROI: BẬT/TẮT` trên notification**), viền đứt nét debug không màu nền trên `TransparentOverlayView.kt`, log `DebugRoi` khi đổi cờ và mỗi lần quét (không chạm `MainActivity.kt`) | `DebugRoiFilterTest` (4/4) PASS |
 | **G1.7** | `c83d468` | Xóa `ScrollTrackingService.kt`, `res/xml/accessibility_service_config.xml` và chuỗi `accessibility_service_description` trong `strings.xml` (giữ `<resources>` rỗng hợp lệ, không còn tham chiếu treo) | `testDebugUnitTest` + `assembleDebug` PASS |
 | **G1.8** | `8b087a5` | `TranslationFallbackPolicy.kt` (thuần JVM, tiền tố `[OCR]` / `[Tải gói]`, bật/tắt debug, log `fallback_summary` gồm `total`/`fallback`/`failed`/`timeout`) + timeout dịch `3000 ms` + `AtomicBoolean` đảm bảo mỗi block hoàn tất 1 lần + hiển thị mờ `alpha=180` không nền trên `TransparentOverlayView.kt` + action `OCR dự phòng: BẬT/TẮT` trên notification (đã dọn luôn warning `Notification.Action.Builder` sang `Icon.createWithResource`) | `TranslationFallbackPolicyTest` (4/4) PASS |
+| **G1.9** | `abc569a` | `ScanObservability.kt` (thuần JVM, tag thống nhất `TranslatorObs`, logcat cục bộ, không ghi nội dung màn hình; debug ghi đầy đủ `session_id`, `scan_id`, `generation`, `frame_timestamp`, `capture_ms`/`ocr_ms`/`translate_ms`/`render_ms`/`total_ms`, `block_before`/`block_filtered`/`block_remaining`, `dropped_frame_count`, `outcome`, `reason`; release chỉ ghi `ERROR`) + tích hợp vào `FloatingTranslatorService.kt` | `ScanObservabilityTest` (4/4) PASS |
+| **G1.10** | `a536a37` | Tách logic thuần JVM `OcrNoiseFilter.kt` (lọc số/timer/tỉ lệ/tọa độ nút nổi, giữ `Cancel`/`Resume`) & `MonitorStopPolicy.kt` (mục 1.7: dừng khi hết block/`SCREEN_OFF`/`onStop`/`Đang`/xoay/lỗi/`onDestroy`, **không** dừng khi `MainActivity` xuống nền) + tích hợp vào `FloatingTranslatorService.kt` | `OcrNoiseFilterTest` (4/4) + `MonitorStopPolicyTest` (3/3) PASS |
+| **G1.11** | `321c662` | `ReplayHarness.kt` (nằm trong `src/test/`, không đóng gói vào APK) chạy lại `OcrNoiseFilter` + `BlockOverlapResolver` + `BorderSampler` + `OverlayStateMachine`, xuất `false_hide`, `false_keep`, `bbox_errors`, `latency_avg_ms`/`latency_p95_ms`; chặn dataset cục bộ trong `.gitignore` (`replay-dataset/`, `android-app/replay-dataset/`, `*.replay.tsv`, `*.replay.json`) + hướng dẫn `docs/G1_11_REPLAY.md` | `ReplayHarnessTest` (2 pass, 1 skipped do chưa có dataset cục bộ) |
+| **G1.12** | `1fb964b` | Thêm `debugImplementation("com.squareup.leakcanary:leakcanary-android:2.14")` vào `android-app/app/build.gradle.kts` (chỉ có trong bản debug) | `assembleDebug` (`app-debug.apk` 35 MB) + `testDebugUnitTest` PASS |
 
-> **Lưu ý kiểm thử:** `testDebugUnitTest` PASS toàn bộ **40/40 test** (7 suite, 0 lỗi) và `assembleDebug` PASS (0 warning biên dịch Kotlin) tại `8b087a5`. Trên VM build lần này `repo.maven.apache.org` trả HTTP `429`, nên Gradle chạy qua mirror chính thức của Google (`maven-central.storage-download.googleapis.com`) bằng `--init-script` tạm ngoài repo (không sửa cấu hình repo) và chế độ `--offline`. Chưa kiểm thử thực tế trên điện thoại vivo OriginOS vì môi trường build là VM Linux không gắn `adb`.
+> **Lưu ý kiểm thử:** `testDebugUnitTest` PASS **53/54 test** (11 suite, 1 skipped là `localDataset_runsWhenPresentInGitignoredDirectory` do chưa đặt dataset thật cục bộ, 0 lỗi) và `assembleDebug` PASS (0 warning Kotlin) tại `1fb964b`. Trên VM build lần này `repo.maven.apache.org` trả HTTP `429`, nên Gradle chạy qua mirror chính thức của Google (`maven-central.storage-download.googleapis.com`) bằng `--init-script` tạm ngoài repo (không sửa cấu hình repo). Chưa kiểm thử thực tế trên điện thoại vivo OriginOS vì môi trường build là VM Linux không gắn `adb`.
 
 ---
 
@@ -47,8 +51,8 @@ Tệp này đánh dấu vị trí dừng hiện tại của kế hoạch **Overl
 - [x] **G1.6** — ROI debug bật/tắt trong phiên chơi (`FloatingTranslatorService`: giữ lâu nút nổi hoặc action trên notification)
 - [x] **G1.7** — Dọn cấu hình `AccessibilityService` cũ (`ScrollTrackingService.kt`, `accessibility_service_config.xml`, chuỗi mô tả)
 - [x] **G1.8** — Hiển thị dự phòng OCR gốc khi dịch `FAILED` / `TIMEOUT`
-- [ ] **G1.9** — Observability bản gọn (log có cấu trúc: `session_id`, `scan_id`, `generation`, `frame_timestamp`, thời gian từng bước, `block_count`, `dropped_frame_count`) *(bước tiếp theo)*
-- [ ] **G1.10** — Hoàn thiện bộ unit test JVM (thêm lọc rác OCR, điều kiện dừng monitor)
-- [ ] **G1.11** — Replay test cục bộ (debug, không commit dataset)
-- [ ] **G1.12** — LeakCanary (`debugImplementation`)
-- [ ] **G1.13** — Đo đạc & kiểm thử thực tế trên vivo OriginOS (gồm điền kết quả spike **G1.0**)
+- [x] **G1.9** — Observability bản gọn (log có cấu trúc: `session_id`, `scan_id`, `generation`, `frame_timestamp`, thời gian từng bước, `block_count`, `dropped_frame_count`)
+- [x] **G1.10** — Hoàn thiện bộ unit test JVM (thêm lọc rác OCR `OcrNoiseFilter`, điều kiện dừng monitor `MonitorStopPolicy`)
+- [x] **G1.11** — Replay test cục bộ (debug, không commit dataset)
+- [x] **G1.12** — LeakCanary (`debugImplementation`)
+- [ ] **G1.13** — Đo đạc & kiểm thử thực tế trên vivo OriginOS (gồm điền kết quả spike **G1.0**, chạy bộ kịch bản lặp 10 lần, chạy 30 phút kiểm tra LeakCanary, đo pin 15 phút có/không ROI) *(bước tiếp theo)*
