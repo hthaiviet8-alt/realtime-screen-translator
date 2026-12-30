@@ -151,6 +151,9 @@ class FloatingTranslatorService : Service() {
             ) {
                 Log.d(TAG_BORDER, "monitor_stop reason=ACTION_SCREEN_OFF")
                 stopBorderMonitor()
+                lastSignature = 0L
+                lastRenderedSignature = ""
+                overlayView?.clear()
                 resetState(ResetReason.SCREEN_OFF)
             }
         }
@@ -1334,8 +1337,18 @@ class FloatingTranslatorService : Service() {
             Log.d(TAG_FRAME, "onDestroy counters acquired=${c.acquired} closed=${c.closed} dropped=${c.dropped}")
         }
         frameCoordinator = null
-        bubbleView?.let { windowManager.removeView(it) }
-        overlayView?.let { windowManager.removeView(it) }
+        bubbleView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+        overlayView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: IllegalArgumentException) {
+            }
+        }
         bubbleView = null
         overlayView = null
         virtualDisplay?.release()
