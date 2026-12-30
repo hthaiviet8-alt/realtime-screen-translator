@@ -63,7 +63,10 @@ import com.translator.state.OverlayState
 import com.translator.state.OverlayStateMachine
 import com.translator.state.ResetReason
 import com.translator.state.ScanResult
+import com.translator.translator.TranslationFallbackPolicy
+import android.graphics.drawable.Icon
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 /**
@@ -111,6 +114,9 @@ class FloatingTranslatorService : Service() {
     )
     private val debugRoiFilter = DebugRoiFilter(
         logger = { event, details -> Log.i(TAG_ROI, "$event $details") }
+    )
+    private val translationFallbackPolicy = TranslationFallbackPolicy(
+        logger = { event, details -> Log.i(TAG_FALLBACK, "$event $details") }
     )
     private val rotationGuard = RotationResizeGuard()
     private var resizeVerifyGeneration = 0L
@@ -216,17 +222,21 @@ class FloatingTranslatorService : Service() {
         const val ACTION_START = "com.translator.ACTION_START"
         const val ACTION_STOP = "com.translator.ACTION_STOP"
         const val ACTION_TOGGLE_ROI_DEBUG = "com.translator.ACTION_TOGGLE_ROI_DEBUG"
+        const val ACTION_TOGGLE_FALLBACK_DEBUG = "com.translator.ACTION_TOGGLE_FALLBACK_DEBUG"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         private const val CHANNEL_ID = "realtime_translator_channel"
         private const val NOTIFICATION_ID = 1001
         private const val REQUEST_TOGGLE_ROI = 2001
+        private const val REQUEST_TOGGLE_FALLBACK = 2002
         private const val TAG_FRAME = "FrameCoordinator"
         private const val TAG_BORDER = "BorderSampler"
         private const val TAG_OVERLAP = "BlockOverlap"
         private const val TAG_ROI = "DebugRoi"
+        private const val TAG_FALLBACK = "TranslateFallback"
         private const val TAG_ROTATION = "RotationGuard"
         private const val CLEAN_FRAME_TIMEOUT_MS = 350L
+        private const val TRANSLATE_TIMEOUT_MS = 3000L
         private const val BORDER_POLL_INTERVAL_MS = 500L
         private const val RESIZE_VERIFY_POLL_MS = 60L
     }
@@ -264,6 +274,10 @@ class FloatingTranslatorService : Service() {
         }
         if (intent?.action == ACTION_TOGGLE_ROI_DEBUG) {
             toggleRoiDebug("notification_action")
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_TOGGLE_FALLBACK_DEBUG) {
+            toggleFallbackDebug("notification_action")
             return START_STICKY
         }
 
@@ -554,19 +568,37 @@ class FloatingTranslatorService : Service() {
                     val results = mutableListOf<TranslatedBlock>()
                     val activeEntries = mutableListOf<ActiveOverlayBlock>()
                     var remaining = blocks.size
+                    var fallbackCount = 0
+                    var failedCount = 0
+                    var timeoutCount = 0
                     val client = translator
 
                     fun finishIfReady() {
                         if (remaining == 0) {
                             if (gen == activeGeneration) {
-                                lastRenderedSignature = renderedSig
-                                overlayView?.updateBlocks(results)
-                                val applied = finishScan(gen, ScanResult.SUCCESS, results.size)
-                                if (applied && stateMachine.state == OverlayState.SHOWING) {
-                                    startBorderMonitor(activeEntries)
+                                translationFallbackPolicy.logScanSummary(
+                                    generation = gen,
+                                    totalBlocks = blocks.size,
+                                    fallbackBlocks = fallbackCount,
+                                    failedCount = failedCount,
+                                    timeoutCount = timeoutCount
+                                )
+                                if (results.isEmpty()) {
+                                    lastRenderedSignature = ""
+                                    overlayView?.clear()
+                                    finishScan(gen, ScanResult.FAILED)
+                                } else {
+                                    lastRenderedSignature = renderedSig
+                                    overlayView?.updateBlocks(results)
+                                    val applied = finishScan(gen, ScanResult.SUCCESS, results.size)
+                                    if (applied && stateMachine.state == OverlayState.SHOWING) {
+                                        startBorderMonitor(activeEntries)
+                                    }
                                 }
                             }
-                            cropped.recycle()
+                            if (!cropped.isRecycled) {
+                                cropped.recycle()
+                            }
                         }
                     }
 
@@ -593,37 +625,78 @@ class FloatingTranslatorService : Service() {
                         val cacheKey = "en|vi|mlkit|${rawText.lowercase()}"
                         val cached = translationCache[cacheKey]
 
-                        fun recordBlock(translatedText: String) {
-                            val tb = TranslatedBlock(translatedText, rect, lum)
+                        fun recordBlock(translatedText: String, isFallback: Boolean = false) {
+                            val tb = TranslatedBlock(translatedText, rect, lum, isFallback = isFallback)
                             results.add(tb)
+                            if (isFallback) fallbackCount++
                             if (baseline != null) {
                                 activeEntries.add(ActiveOverlayBlock(blockId, tb, boxBounds, baseline))
                             }
                         }
 
                         if (cached != null) {
-                            recordBlock(cached)
+                            recordBlock(cached, isFallback = false)
                             remaining--
                             finishIfReady()
                         } else if (client != null && translatorReady) {
-                            client.translate(rawText)
-                                .addOnSuccessListener { translated ->
-                                    translationCache[cacheKey] = translated
-                                    if (translationCache.size > 300) {
-                                        val first = translationCache.keys.firstOrNull()
-                                        if (first != null) translationCache.remove(first)
+                            val settled = AtomicBoolean(false)
+                            val timeoutRunnable = Runnable {
+                                if (settled.compareAndSet(false, true)) {
+                                    timeoutCount++
+                                    if (gen == activeGeneration) {
+                                        val fallback = translationFallbackPolicy.resolveFailure(
+                                            rawText,
+                                            isTimeout = true
+                                        )
+                                        if (fallback != null) {
+                                            recordBlock(fallback.text, isFallback = fallback.isFallback)
+                                        }
                                     }
-                                    recordBlock(translated)
-                                }
-                                .addOnFailureListener {
-                                    recordBlock(rawText)
-                                }
-                                .addOnCompleteListener {
                                     remaining--
                                     finishIfReady()
                                 }
+                            }
+                            handler.postDelayed(timeoutRunnable, TRANSLATE_TIMEOUT_MS)
+
+                            client.translate(rawText)
+                                .addOnSuccessListener { translated ->
+                                    if (settled.compareAndSet(false, true)) {
+                                        handler.removeCallbacks(timeoutRunnable)
+                                        translationCache[cacheKey] = translated
+                                        if (translationCache.size > 300) {
+                                            val first = translationCache.keys.firstOrNull()
+                                            if (first != null) translationCache.remove(first)
+                                        }
+                                        if (gen == activeGeneration) {
+                                            recordBlock(translated, isFallback = false)
+                                        }
+                                        remaining--
+                                        finishIfReady()
+                                    }
+                                }
+                                .addOnFailureListener {
+                                    if (settled.compareAndSet(false, true)) {
+                                        handler.removeCallbacks(timeoutRunnable)
+                                        failedCount++
+                                        if (gen == activeGeneration) {
+                                            val fallback = translationFallbackPolicy.resolveFailure(
+                                                rawText,
+                                                isTimeout = false
+                                            )
+                                            if (fallback != null) {
+                                                recordBlock(fallback.text, isFallback = fallback.isFallback)
+                                            }
+                                        }
+                                        remaining--
+                                        finishIfReady()
+                                    }
+                                }
                         } else {
-                            recordBlock("Đang tải gói dịch... $rawText")
+                            failedCount++
+                            val fallback = translationFallbackPolicy.resolveModelUnavailable(rawText)
+                            if (fallback != null) {
+                                recordBlock(fallback.text, isFallback = fallback.isFallback)
+                            }
                             remaining--
                             finishIfReady()
                         }
@@ -965,10 +1038,27 @@ class FloatingTranslatorService : Service() {
         )
         val roiActionLabel = if (debugRoiFilter.enabled) "ROI: BẬT" else "ROI: TẮT"
         val toggleAction = Notification.Action.Builder(
-            android.R.drawable.ic_menu_crop,
+            Icon.createWithResource(this, android.R.drawable.ic_menu_crop),
             roiActionLabel,
             togglePendingIntent
         ).build()
+
+        val fallbackIntent = Intent(this, FloatingTranslatorService::class.java).apply {
+            action = ACTION_TOGGLE_FALLBACK_DEBUG
+        }
+        val fallbackPendingIntent = PendingIntent.getService(
+            this,
+            REQUEST_TOGGLE_FALLBACK,
+            fallbackIntent,
+            pendingFlags
+        )
+        val fallbackLabel = if (translationFallbackPolicy.enabled) "OCR dự phòng: BẬT" else "OCR dự phòng: TẮT"
+        val fallbackAction = Notification.Action.Builder(
+            Icon.createWithResource(this, android.R.drawable.ic_menu_edit),
+            fallbackLabel,
+            fallbackPendingIntent
+        ).build()
+
         val modeHint = if (debugRoiFilter.enabled) {
             "Đang bật ROI debug (vùng thoại dưới)."
         } else {
@@ -979,6 +1069,7 @@ class FloatingTranslatorService : Service() {
             .setContentText(modeHint)
             .setSmallIcon(android.R.drawable.ic_menu_search)
             .addAction(toggleAction)
+            .addAction(fallbackAction)
             .build()
     }
 
@@ -993,6 +1084,20 @@ class FloatingTranslatorService : Service() {
             "ROI Debug: BẬT (vùng thoại dưới)"
         } else {
             "ROI Debug: TẮT (toàn màn hình)"
+        }
+        android.widget.Toast.makeText(this, label, android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    private fun toggleFallbackDebug(source: String) {
+        val enabled = translationFallbackPolicy.toggle(source)
+        lastSignature = 0L
+        lastRenderedSignature = ""
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(NOTIFICATION_ID, buildNotification())
+        val label = if (enabled) {
+            "OCR dự phòng khi dịch lỗi: BẬT"
+        } else {
+            "OCR dự phòng khi dịch lỗi: TẮT"
         }
         android.widget.Toast.makeText(this, label, android.widget.Toast.LENGTH_SHORT).show()
     }

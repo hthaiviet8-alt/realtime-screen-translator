@@ -14,7 +14,8 @@ import android.view.View
 data class TranslatedBlock(
     val text: String,
     val bounds: RectF,
-    val bgLuminance: Int // 0..255
+    val bgLuminance: Int, // 0..255
+    val isFallback: Boolean = false
 )
 
 /**
@@ -80,8 +81,11 @@ class TransparentOverlayView(context: Context) : View(context) {
             fillPaint.textSize = estFontSize
 
             val isLightBg = block.bgLuminance > 135
+            val alpha = if (block.isFallback) 180 else 255
             fillPaint.color = if (isLightBg) Color.parseColor("#111111") else Color.WHITE
             strokePaint.color = if (isLightBg) Color.WHITE else Color.BLACK
+            fillPaint.alpha = alpha
+            strokePaint.alpha = alpha
 
             val strokeLayout = StaticLayout.Builder
                 .obtain(block.text, 0, block.text.length, strokePaint, boxWidth)
