@@ -194,6 +194,19 @@ class FloatingTranslatorService : Service() {
         }
     }
 
+    private var pendingDirty = false
+    private var pendingDirtyClearFirst = false
+    private val pendingRetryRunnable = Runnable {
+        if (!autoModeActive || !pendingDirty || isAutoScanInFlight) return@Runnable
+        pendingDirty = false
+        val clearFirst = pendingDirtyClearFirst
+        pendingDirtyClearFirst = false
+        if (clearFirst) {
+            unchangedStreak = 0
+        }
+        startAutoRescan(clearFirst = clearFirst)
+    }
+
     private fun startAutoWatch() {
         stopAutoWatch()
         if (!autoModeActive) return
@@ -204,13 +217,18 @@ class FloatingTranslatorService : Service() {
 
     private fun stopAutoWatch() {
         autoWatchGeneration++
+        pendingDirty = false
+        pendingDirtyClearFirst = false
         handler.removeCallbacks(autoWatchRunnable)
+        handler.removeCallbacks(pendingRetryRunnable)
     }
 
     private fun stopAutoMode(clearOverlay: Boolean) {
         autoModeActive = false
         isAutoScanInFlight = false
         needsInitialAutoScan = false
+        pendingDirty = false
+        pendingDirtyClearFirst = false
         stopAutoWatch()
         stopBorderMonitor()
         lastSignature = 0L
@@ -486,25 +504,37 @@ class FloatingTranslatorService : Service() {
 
                         val diff = compareThumbnails(prevThumb, currThumb, blockBoundsSnapshot, imgW, imgH)
                         val now = SystemClock.uptimeMillis()
+                        // P3: Hard cap minGap at 1000ms so unchangedStreak never exceeds budget.
                         val minGap = if (diff.globalRatio >= 0.20f) {
                             MIN_AUTO_RESCAN_GAP_MS
                         } else {
-                            (MIN_AUTO_RESCAN_GAP_MS + unchangedStreak * 450L).coerceAtMost(2500L)
+                            (MIN_AUTO_RESCAN_GAP_MS + unchangedStreak * 200L)
+                                .coerceIn(MIN_AUTO_RESCAN_GAP_MS, MAX_AUTO_RESCAN_GAP_MS)
                         }
 
-                        if (now - lastCleanScanAtMs >= minGap) {
-                            val shouldRescan = if (blockBoundsSnapshot.isEmpty()) {
-                                diff.totalChanged >= 4 || diff.globalRatio >= 0.015f
-                            } else {
-                                diff.blockRegionChanged || diff.globalRatio >= 0.12f || diff.maxStripRatio >= 0.22f
-                            }
-                            if (shouldRescan) {
-                                val isMajorSceneChange = diff.globalRatio >= 0.28f
+                        val shouldRescan = if (blockBoundsSnapshot.isEmpty()) {
+                            diff.totalChanged >= 4 || diff.globalRatio >= 0.015f
+                        } else {
+                            diff.blockRegionChanged || diff.globalRatio >= 0.12f || diff.maxStripRatio >= 0.22f
+                        }
+                        if (shouldRescan) {
+                            val isMajorSceneChange = diff.globalRatio >= 0.28f
+                            val elapsed = now - lastCleanScanAtMs
+                            if (elapsed >= minGap) {
+                                pendingDirty = false
+                                handler.removeCallbacks(pendingRetryRunnable)
                                 if (isMajorSceneChange) {
                                     unchangedStreak = 0
                                 }
                                 // Keep dirtyBaseline until clean capture + OCR succeeds so timeouts retry cleanly
                                 startAutoRescan(clearFirst = isMajorSceneChange)
+                            } else {
+                                // P2: Schedule retry when minGap expires even if no new frame arrives.
+                                pendingDirty = true
+                                pendingDirtyClearFirst = pendingDirtyClearFirst || isMajorSceneChange
+                                val waitMs = (minGap - elapsed).coerceAtLeast(16L)
+                                handler.removeCallbacks(pendingRetryRunnable)
+                                handler.postDelayed(pendingRetryRunnable, waitMs)
                             }
                         }
                         handler.postDelayed(autoWatchRunnable, AUTO_POLL_INTERVAL_MS)
@@ -545,6 +575,7 @@ class FloatingTranslatorService : Service() {
         private const val RESIZE_VERIFY_POLL_MS = 60L
         private const val AUTO_POLL_INTERVAL_MS = 550L
         private const val MIN_AUTO_RESCAN_GAP_MS = 450L
+        private const val MAX_AUTO_RESCAN_GAP_MS = 1000L
         private const val GRID_COLS = 32
         private const val GRID_ROWS = 48
         private const val CELL_DIFF_THRESHOLD = 54
@@ -602,15 +633,15 @@ class FloatingTranslatorService : Service() {
         }
         if (intent?.action == SpikeG10Probe.ACTION_SPIKE_TEST_SECOND_VD) {
             SpikeG10Probe.testSecondVirtualDisplay(mediaProjection, windowManager, handler)
-            return START_STICKY
+            return START_NOT_STICKY
         }
         if (intent?.action == ACTION_TOGGLE_ROI_DEBUG) {
             toggleRoiDebug("notification_action")
-            return START_STICKY
+            return START_NOT_STICKY
         }
         if (intent?.action == ACTION_TOGGLE_FALLBACK_DEBUG) {
             toggleFallbackDebug("notification_action")
-            return START_STICKY
+            return START_NOT_STICKY
         }
 
         val notification = buildNotification()
@@ -625,11 +656,14 @@ class FloatingTranslatorService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (e: Exception) {
+            Log.e(TAG_FRAME, "startForeground failed: ${e.message}")
             android.widget.Toast.makeText(
                 this,
                 "Lỗi startForeground: ${e.message}",
                 android.widget.Toast.LENGTH_LONG
             ).show()
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -648,11 +682,20 @@ class FloatingTranslatorService : Service() {
                 mediaProjection = mp
                 setupVirtualDisplay(mp)
             } catch (e: Exception) {
+                Log.e(TAG_FRAME, "MediaProjection startup failed: ${e.message}")
+                virtualDisplay?.release()
+                virtualDisplay = null
+                imageReader?.close()
+                imageReader = null
+                mediaProjection?.stop()
+                mediaProjection = null
                 android.widget.Toast.makeText(
                     this,
                     "Lỗi MediaProjection: ${e.message}",
                     android.widget.Toast.LENGTH_LONG
                 ).show()
+                stopSelf()
+                return START_NOT_STICKY
             }
         }
 
@@ -671,7 +714,7 @@ class FloatingTranslatorService : Service() {
                 android.widget.Toast.LENGTH_LONG
             ).show()
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun setupVirtualDisplay(mp: MediaProjection) {
