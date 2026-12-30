@@ -109,8 +109,29 @@ class FloatingTranslatorService : Service() {
     private var lastSignature = 0L
     private var lastRenderedSignature = ""
     private var lastStatusMessage: String? = null
+    private var autoModeActive = false
+    private var isAutoScanInFlight = false
+    private var lastBlockScreenBounds: List<BoxBounds> = emptyList()
+    private var dirtyBaseline: IntArray? = null
+    private var dirtyThumbWidth = 0
+    private var dirtyThumbHeight = 0
+    private var lastCleanScanAtMs = 0L
+    private var unchangedStreak = 0
+    private var needsInitialAutoScan = false
+    private var autoWatchGeneration = 0L
+    private val autoWatchRunnable = object : Runnable {
+        override fun run() {
+            if (!autoModeActive) return
+            val watchGen = autoWatchGeneration
+            if (stateMachine.state != OverlayState.SCANNING && rotationGuard.canStartScan()) {
+                runAutoWatchTick(watchGen)
+            } else if (autoModeActive && watchGen == autoWatchGeneration) {
+                handler.postDelayed(this, AUTO_POLL_INTERVAL_MS)
+            }
+        }
+    }
     private val resetBubbleLabelRunnable = Runnable {
-        if (stateMachine.state == OverlayState.IDLE) {
+        if (!autoModeActive && stateMachine.state == OverlayState.IDLE) {
             renderBubbleState(OverlayState.IDLE)
         }
     }
@@ -121,6 +142,13 @@ class FloatingTranslatorService : Service() {
         val translated: TranslatedBlock,
         val bounds: BoxBounds,
         val baseline: BorderSample
+    )
+
+    private data class ThumbnailDiff(
+        val totalChanged: Int,
+        val globalRatio: Float,
+        val blockRegionChanged: Boolean,
+        val maxStripRatio: Float
     )
 
     private val borderSampler = BorderSampler(
@@ -160,12 +188,39 @@ class FloatingTranslatorService : Service() {
                 MonitorStopPolicy.shouldStop(MonitorEvent.ACTION_SCREEN_OFF)
             ) {
                 Log.d(TAG_BORDER, "monitor_stop reason=ACTION_SCREEN_OFF")
-                stopBorderMonitor()
-                lastSignature = 0L
-                lastRenderedSignature = ""
-                overlayView?.clear()
+                stopAutoMode(clearOverlay = true)
                 resetState(ResetReason.SCREEN_OFF)
             }
+        }
+    }
+
+    private fun startAutoWatch() {
+        stopAutoWatch()
+        if (!autoModeActive) return
+        val watchGen = autoWatchGeneration
+        handler.postDelayed(autoWatchRunnable, AUTO_POLL_INTERVAL_MS)
+        Log.d(TAG_FRAME, "auto_watch_start gen=$watchGen")
+    }
+
+    private fun stopAutoWatch() {
+        autoWatchGeneration++
+        handler.removeCallbacks(autoWatchRunnable)
+    }
+
+    private fun stopAutoMode(clearOverlay: Boolean) {
+        autoModeActive = false
+        isAutoScanInFlight = false
+        needsInitialAutoScan = false
+        stopAutoWatch()
+        stopBorderMonitor()
+        lastSignature = 0L
+        lastRenderedSignature = ""
+        lastBlockScreenBounds = emptyList()
+        dirtyBaseline = null
+        unchangedStreak = 0
+        overlayView?.visibility = View.VISIBLE
+        if (clearOverlay) {
+            overlayView?.clear()
         }
     }
 
@@ -173,7 +228,13 @@ class FloatingTranslatorService : Service() {
         val outcome = stateMachine.onScanFinished(gen, result, blockCount)
         activeGeneration = stateMachine.generation
         if (outcome.applied) {
-            renderBubbleState(outcome.newState)
+            isAutoScanInFlight = false
+            // Keep green "Đang" while auto mode stays active so the bubble doesn't bounce back to "Dịch".
+            if (autoModeActive) {
+                renderBubbleState(OverlayState.SHOWING)
+            } else {
+                renderBubbleState(outcome.newState)
+            }
         }
         return outcome.applied
     }
@@ -181,6 +242,7 @@ class FloatingTranslatorService : Service() {
     private fun resetState(reason: ResetReason) {
         val outcome = stateMachine.cancelOrReset(reason)
         activeGeneration = stateMachine.generation
+        isAutoScanInFlight = false
         activeScanTrace?.let { trace ->
             trace.finish(
                 outcome = ScanResult.CANCELLED.name,
@@ -190,9 +252,9 @@ class FloatingTranslatorService : Service() {
             activeScanTrace = null
         }
         if (outcome.applied || reason != ResetReason.USER_STOP) {
-            renderBubbleState(stateMachine.state)
+            renderBubbleState(if (autoModeActive) OverlayState.SHOWING else stateMachine.state)
         }
-        if (outcome.shouldShowRescanHint) {
+        if (outcome.shouldShowRescanHint && !autoModeActive) {
             showRescanHint()
         }
     }
@@ -205,7 +267,12 @@ class FloatingTranslatorService : Service() {
         ).show()
     }
 
-    private fun reportStatus(shortLabel: String, detail: String, isError: Boolean = false) {
+    private fun reportStatus(
+        shortLabel: String,
+        detail: String,
+        isError: Boolean = false,
+        showToast: Boolean = true
+    ) {
         lastStatusMessage = detail
         if (isError) {
             observability.logError("scan_status", detail.replace(' ', '_'))
@@ -217,11 +284,13 @@ class FloatingTranslatorService : Service() {
             manager.notify(NOTIFICATION_ID, buildNotification())
         } catch (_: Throwable) {
         }
-        try {
-            android.widget.Toast.makeText(this, detail, android.widget.Toast.LENGTH_SHORT).show()
-        } catch (_: Throwable) {
+        if (showToast) {
+            try {
+                android.widget.Toast.makeText(this, detail, android.widget.Toast.LENGTH_SHORT).show()
+            } catch (_: Throwable) {
+            }
         }
-        if (stateMachine.state == OverlayState.IDLE) {
+        if (!autoModeActive && stateMachine.state == OverlayState.IDLE) {
             val tv = bubbleView as? TextView ?: return
             handler.removeCallbacks(resetBubbleLabelRunnable)
             tv.text = shortLabel
@@ -255,29 +324,201 @@ class FloatingTranslatorService : Service() {
         }
     }
 
-    private fun triggerSingleScan(gen: Long) {
+    private fun startAutoRescan(clearFirst: Boolean) {
+        if (!autoModeActive || !rotationGuard.canStartScan()) return
+        if (stateMachine.state == OverlayState.SHOWING) {
+            stateMachine.onBubbleTap()
+        }
+        if (stateMachine.state != OverlayState.IDLE) return
+        val (action, gen) = stateMachine.onBubbleTap()
+        activeGeneration = stateMachine.generation
+        if (action == BubbleUiAction.START_SCAN) {
+            isAutoScanInFlight = true
+            // Stay green "Đang" quietly during automatic background rescans
+            renderBubbleState(OverlayState.SHOWING)
+            triggerScan(gen, clearFirst = clearFirst, isAuto = true)
+        }
+    }
+
+    private fun triggerScan(gen: Long, clearFirst: Boolean, isAuto: Boolean) {
         stopBorderMonitor()
         lastSignature = 0L
-        lastRenderedSignature = ""
+        lastCleanScanAtMs = SystemClock.uptimeMillis()
+        if (clearFirst) {
+            lastRenderedSignature = ""
+        }
         val trace = observability.startScan(gen)
         activeScanTrace = trace
         val overlay = overlayView
-        overlay?.clear()
-        if (overlay != null) {
+        val hasDrawnBlocks = overlay?.hasBlocks() == true
+        if (clearFirst) {
+            overlay?.clear()
+        }
+
+        // Only allow stale fallback when overlay is already empty/cleared (prevents self-translation)
+        val allowStale = !hasDrawnBlocks || clearFirst
+
+        if (overlay != null && hasDrawnBlocks) {
+            // Keep existing text drawn while briefly hiding for 2 compositor frames to avoid blanking
             overlay.visibility = View.INVISIBLE
-            // Wait 2 compositor frames, then record clean-frame gate timestamp
             overlay.postOnAnimation {
                 overlay.postOnAnimation {
                     if (gen == activeGeneration) {
-                        captureAndTranslate(gen, gateClockNowNanos(), trace)
+                        captureAndTranslate(gen, gateClockNowNanos(), trace, allowStale, isAuto)
                     } else {
+                        overlay.visibility = View.VISIBLE
                         trace.finish(ScanResult.CANCELLED.name, reason = "stale_before_capture")
-                        reportStatus("Hủy", "Bị hủy trước khi chụp", isError = false)
+                        if (!isAuto) {
+                            reportStatus("Hủy", "Bị hủy trước khi chụp", isError = false)
+                        }
                     }
                 }
             }
         } else {
-            captureAndTranslate(gen, gateClockNowNanos(), trace)
+            captureAndTranslate(
+                gen = gen,
+                minTimestampNanos = Long.MIN_VALUE,
+                trace = trace,
+                allowStaleFallback = true,
+                isAuto = isAuto
+            )
+        }
+    }
+
+    private fun scheduleDirtyBaselineRefresh(gen: Long) {
+        if (!autoModeActive) return
+        val overlay = overlayView ?: return
+        overlay.postOnAnimation {
+            overlay.postOnAnimation {
+                if (!autoModeActive || gen != activeGeneration) return@postOnAnimation
+                val coordinator = frameCoordinator ?: return@postOnAnimation
+                val bubbleBounds = getBubbleScreenBounds(paddingPx = 8)
+                val roiBounds = getActiveRoiBounds()
+                captureExecutor.execute {
+                    val result = coordinator.withLatestFrame(
+                        isCancelled = { !autoModeActive || gen != activeGeneration }
+                    ) { frame ->
+                        Triple(
+                            extractThumbnail(frame, bubbleBounds, roiBounds),
+                            frame.width,
+                            frame.height
+                        )
+                    }
+                    handler.post {
+                        if (!autoModeActive || gen != activeGeneration) return@post
+                        if (result.outcome == FrameOutcome.ACQUIRED) {
+                            val (thumb, fw, fh) = result.value ?: return@post
+                            dirtyBaseline = thumb
+                            dirtyThumbWidth = fw
+                            dirtyThumbHeight = fh
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun runAutoWatchTick(watchGen: Long) {
+        if (!autoModeActive || watchGen != autoWatchGeneration) return
+        val coordinator = frameCoordinator ?: run {
+            handler.postDelayed(autoWatchRunnable, AUTO_POLL_INTERVAL_MS)
+            return
+        }
+        val bubbleBounds = getBubbleScreenBounds(paddingPx = 8)
+        val roiBounds = getActiveRoiBounds()
+        val blockBoundsSnapshot = lastBlockScreenBounds
+
+        captureExecutor.execute {
+            val result = coordinator.withLatestFrame(
+                isCancelled = { !autoModeActive || watchGen != autoWatchGeneration }
+            ) { frame ->
+                Triple(
+                    extractThumbnail(frame, bubbleBounds, roiBounds),
+                    frame.width,
+                    frame.height
+                )
+            }
+
+            handler.post {
+                if (!autoModeActive || watchGen != autoWatchGeneration) return@post
+                if (stateMachine.state == OverlayState.SCANNING || !rotationGuard.canStartScan()) {
+                    handler.postDelayed(autoWatchRunnable, AUTO_POLL_INTERVAL_MS)
+                    return@post
+                }
+
+                when (result.outcome) {
+                    FrameOutcome.ACQUIRED -> {
+                        val (currThumb, imgW, imgH) = result.value ?: run {
+                            handler.postDelayed(autoWatchRunnable, AUTO_POLL_INTERVAL_MS)
+                            return@post
+                        }
+                        val prevThumb = dirtyBaseline
+                        if (prevThumb == null || prevThumb.size != currThumb.size) {
+                            dirtyBaseline = currThumb
+                            dirtyThumbWidth = imgW
+                            dirtyThumbHeight = imgH
+                            if (needsInitialAutoScan) {
+                                startAutoRescan(clearFirst = false)
+                            }
+                            handler.postDelayed(autoWatchRunnable, AUTO_POLL_INTERVAL_MS)
+                            return@post
+                        }
+
+                        if (needsInitialAutoScan) {
+                            dirtyBaseline = currThumb
+                            dirtyThumbWidth = imgW
+                            dirtyThumbHeight = imgH
+                            startAutoRescan(clearFirst = false)
+                            handler.postDelayed(autoWatchRunnable, AUTO_POLL_INTERVAL_MS)
+                            return@post
+                        }
+
+                        if (imgW != dirtyThumbWidth || imgH != dirtyThumbHeight) {
+                            dirtyBaseline = currThumb
+                            dirtyThumbWidth = imgW
+                            dirtyThumbHeight = imgH
+                            lastBlockScreenBounds = emptyList()
+                            unchangedStreak = 0
+                            startAutoRescan(clearFirst = true)
+                            handler.postDelayed(autoWatchRunnable, AUTO_POLL_INTERVAL_MS)
+                            return@post
+                        }
+
+                        val diff = compareThumbnails(prevThumb, currThumb, blockBoundsSnapshot, imgW, imgH)
+                        val now = SystemClock.uptimeMillis()
+                        val minGap = if (diff.globalRatio >= 0.20f) {
+                            MIN_AUTO_RESCAN_GAP_MS
+                        } else {
+                            (MIN_AUTO_RESCAN_GAP_MS + unchangedStreak * 450L).coerceAtMost(2500L)
+                        }
+
+                        if (now - lastCleanScanAtMs >= minGap) {
+                            val shouldRescan = if (blockBoundsSnapshot.isEmpty()) {
+                                diff.totalChanged >= 4 || diff.globalRatio >= 0.015f
+                            } else {
+                                diff.blockRegionChanged || diff.globalRatio >= 0.12f || diff.maxStripRatio >= 0.22f
+                            }
+                            if (shouldRescan) {
+                                val isMajorSceneChange = diff.globalRatio >= 0.28f
+                                if (isMajorSceneChange) {
+                                    unchangedStreak = 0
+                                }
+                                // Keep dirtyBaseline until clean capture + OCR succeeds so timeouts retry cleanly
+                                startAutoRescan(clearFirst = isMajorSceneChange)
+                            }
+                        }
+                        handler.postDelayed(autoWatchRunnable, AUTO_POLL_INTERVAL_MS)
+                    }
+                    FrameOutcome.TIMEOUT,
+                    FrameOutcome.CANCELLED -> {
+                        handler.postDelayed(autoWatchRunnable, AUTO_POLL_INTERVAL_MS)
+                    }
+                    FrameOutcome.ERROR -> {
+                        Log.e(TAG_FRAME, "auto_watch_error: ${result.errorMessage}")
+                        handler.postDelayed(autoWatchRunnable, AUTO_POLL_INTERVAL_MS)
+                    }
+                }
+            }
         }
     }
 
@@ -302,6 +543,12 @@ class FloatingTranslatorService : Service() {
         private const val TRANSLATE_TIMEOUT_MS = 3000L
         private const val BORDER_POLL_INTERVAL_MS = 500L
         private const val RESIZE_VERIFY_POLL_MS = 60L
+        private const val AUTO_POLL_INTERVAL_MS = 550L
+        private const val MIN_AUTO_RESCAN_GAP_MS = 450L
+        private const val GRID_COLS = 32
+        private const val GRID_ROWS = 48
+        private const val CELL_DIFF_THRESHOLD = 54
+        private const val MASKED_PIXEL = -1
     }
 
     override fun onCreate() {
@@ -333,7 +580,18 @@ class FloatingTranslatorService : Service() {
         translator = client
         val conditions = DownloadConditions.Builder().build()
         client.downloadModelIfNeeded(conditions)
-            .addOnSuccessListener { translatorReady = true }
+            .addOnSuccessListener {
+                translatorReady = true
+                if (autoModeActive) {
+                    lastSignature = 0L
+                    lastRenderedSignature = ""
+                    dirtyBaseline = null
+                    unchangedStreak = 0
+                    if (stateMachine.state != OverlayState.SCANNING) {
+                        startAutoRescan(clearFirst = false)
+                    }
+                }
+            }
             .addOnFailureListener { translatorReady = false }
     }
 
@@ -420,8 +678,7 @@ class FloatingTranslatorService : Service() {
         val cb = object : MediaProjection.Callback() {
             override fun onStop() {
                 Log.d(TAG_BORDER, "monitor_stop reason=MediaProjection.onStop")
-                stopBorderMonitor()
-                overlayView?.clear()
+                stopAutoMode(clearOverlay = true)
                 resetState(ResetReason.PROJECTION_STOPPED)
                 android.widget.Toast.makeText(
                     this@FloatingTranslatorService,
@@ -476,10 +733,17 @@ class FloatingTranslatorService : Service() {
         )
     }
 
-    private fun captureAndTranslate(gen: Long, minTimestampNanos: Long, trace: ScanTrace) {
+    private fun captureAndTranslate(
+        gen: Long,
+        minTimestampNanos: Long,
+        trace: ScanTrace,
+        allowStaleFallback: Boolean,
+        isAuto: Boolean
+    ) {
         val coordinator = frameCoordinator ?: run {
             overlayView?.visibility = View.VISIBLE
             trace.finish(ScanResult.FAILED.name, reason = "frame_coordinator_null", isError = true)
+            stopAutoMode(clearOverlay = true)
             finishScan(gen, ScanResult.FAILED)
             reportStatus("NoMP", "Chưa có quyền chụp màn hình — mở lại app và cấp quyền", isError = true)
             return
@@ -505,7 +769,7 @@ class FloatingTranslatorService : Service() {
                 minTimestampNanos = minTimestampNanos,
                 timeoutMs = CLEAN_FRAME_TIMEOUT_MS,
                 isCancelled = { gen != activeGeneration },
-                allowStaleFallbackOnTimeout = true,
+                allowStaleFallbackOnTimeout = allowStaleFallback,
                 onDiscardFallback = { bmp ->
                     if (!bmp.isRecycled) bmp.recycle()
                 },
@@ -524,7 +788,9 @@ class FloatingTranslatorService : Service() {
                 if (gen != activeGeneration) {
                     cropped?.recycle()
                     trace.finish(ScanResult.CANCELLED.name, reason = "stale_after_capture")
-                    reportStatus("Hủy", "Bị hủy sau khi chụp (gen cũ)", isError = false)
+                    if (!isAuto) {
+                        reportStatus("Hủy", "Bị hủy sau khi chụp (gen cũ)", isError = false)
+                    }
                     return@post
                 }
 
@@ -533,7 +799,7 @@ class FloatingTranslatorService : Service() {
                         if (cropped == null) {
                             trace.finish(ScanResult.FAILED.name, reason = "null_bitmap", isError = true)
                             finishScan(gen, ScanResult.FAILED)
-                            reportStatus("Null", "Ảnh chụp bị rỗng (null bitmap)", isError = true)
+                            reportStatus("Null", "Ảnh chụp bị rỗng (null bitmap)", isError = true, showToast = !isAuto)
                             return@post
                         }
                         val sizeCheck = rotationGuard.onFrameDimensions(cropped.width, cropped.height)
@@ -546,30 +812,37 @@ class FloatingTranslatorService : Service() {
                             )
                             finishScan(gen, ScanResult.FAILED)
                             if (sizeCheck == ResizeCheckResult.REQUIRES_RESTART) {
+                                stopAutoMode(clearOverlay = true)
                                 reportStatus("Rst", RotationResizeGuard.RESTART_REQUIRED_MESSAGE, isError = true)
                             } else {
                                 reportStatus(
                                     "Size",
                                     "Sai kích thước: ảnh=${cropped.width}x${cropped.height} cần=${rotationGuard.expectedWidth}x${rotationGuard.expectedHeight}",
-                                    isError = true
+                                    isError = true,
+                                    showToast = !isAuto
                                 )
                             }
                             return@post
                         }
-                        processCapturedBitmap(gen, cropped, trace)
+                        needsInitialAutoScan = false
+                        processCapturedBitmap(gen, cropped, trace, isAuto = isAuto)
                     }
                     FrameOutcome.CANCELLED -> {
                         cropped?.recycle()
                         trace.finish(ScanResult.CANCELLED.name, reason = "capture_cancelled")
                         finishScan(gen, ScanResult.CANCELLED)
-                        reportStatus("Hủy", "Chụp màn hình bị hủy", isError = false)
+                        if (!isAuto) {
+                            reportStatus("Hủy", "Chụp màn hình bị hủy", isError = false)
+                        }
                     }
                     FrameOutcome.TIMEOUT -> {
                         cropped?.recycle()
                         trace.finish(ScanResult.TIMEOUT.name, reason = "clean_frame_timeout")
                         finishScan(gen, ScanResult.TIMEOUT)
-                        Log.w(TAG_FRAME, "clean_frame_timeout dropped=${frameResult.droppedCount}")
-                        reportStatus("TO", "Không nhận được khung hình nào (d=${frameResult.droppedCount})", isError = true)
+                        Log.w(TAG_FRAME, "clean_frame_timeout dropped=${frameResult.droppedCount} isAuto=$isAuto")
+                        if (!isAuto) {
+                            reportStatus("TO", "Không nhận được khung hình nào (d=${frameResult.droppedCount})", isError = true)
+                        }
                     }
                     FrameOutcome.ERROR -> {
                         cropped?.recycle()
@@ -580,22 +853,26 @@ class FloatingTranslatorService : Service() {
                         )
                         finishScan(gen, ScanResult.FAILED)
                         Log.e(TAG_FRAME, "clean_frame_error: ${frameResult.errorMessage}")
-                        reportStatus("Lỗi", "Lỗi chụp màn hình: ${frameResult.errorMessage ?: "unknown"}", isError = true)
+                        reportStatus("Lỗi", "Lỗi chụp màn hình: ${frameResult.errorMessage ?: "unknown"}", isError = true, showToast = !isAuto)
                     }
                 }
             }
         }
     }
 
-    private fun processCapturedBitmap(gen: Long, cropped: Bitmap, trace: ScanTrace) {
+    private fun processCapturedBitmap(gen: Long, cropped: Bitmap, trace: ScanTrace, isAuto: Boolean) {
         try {
             // Lightweight signature check to avoid re-running OCR on identical static frames
             val sig = computeQuickSignature(cropped)
-            if (sig == lastSignature) {
+            if (sig == lastSignature && lastSignature != 0L) {
                 cropped.recycle()
+                unchangedStreak = (unchangedStreak + 1).coerceAtMost(6)
                 trace.finish(ScanResult.EMPTY.name, reason = "identical_frame_signature")
                 finishScan(gen, ScanResult.EMPTY)
-                reportStatus("Same", "Khung hình không đổi", isError = false)
+                scheduleDirtyBaselineRefresh(gen)
+                if (!isAuto) {
+                    reportStatus("Same", "Khung hình không đổi", isError = false)
+                }
                 return
             }
             lastSignature = sig
@@ -611,16 +888,7 @@ class FloatingTranslatorService : Service() {
                     }
 
                     // Exclude floating bubble by screen coordinates instead of matching its label text
-                    val bubbleBounds = bubbleView?.let { bv ->
-                        val loc = IntArray(2)
-                        bv.getLocationOnScreen(loc)
-                        BoxBounds(
-                            loc[0],
-                            loc[1],
-                            loc[0] + bv.width,
-                            loc[1] + bv.height
-                        )
-                    }
+                    val bubbleBounds = getBubbleScreenBounds(paddingPx = 8)
 
                     // Filter out numbers, timers (00:18), ratios (50/100), stats, bubble region, and optional debug ROI
                     val rawCount = visionText.textBlocks.size
@@ -668,15 +936,20 @@ class FloatingTranslatorService : Service() {
                     )
                     if (blocks.isEmpty()) {
                         lastRenderedSignature = ""
+                        lastBlockScreenBounds = emptyList()
+                        unchangedStreak = 0
                         overlayView?.clear()
                         cropped.recycle()
                         trace.finish(ScanResult.EMPTY.name, reason = "no_valid_ocr_blocks")
                         finishScan(gen, ScanResult.EMPTY)
-                        reportStatus(
-                            "0ch",
-                            "0 chữ hợp lệ (raw=$rawCount, lọc=${rawCount - filteredOcrBlocks.size}, roi=$roiFilteredCount)",
-                            isError = false
-                        )
+                        scheduleDirtyBaselineRefresh(gen)
+                        if (!isAuto) {
+                            reportStatus(
+                                "0ch",
+                                "0 chữ hợp lệ (raw=$rawCount, lọc=${rawCount - filteredOcrBlocks.size}, roi=$roiFilteredCount)",
+                                isError = false
+                            )
+                        }
                         return@addOnSuccessListener
                     }
 
@@ -687,12 +960,26 @@ class FloatingTranslatorService : Service() {
                     }
                     if (renderedSig == lastRenderedSignature) {
                         cropped.recycle()
+                        unchangedStreak = (unchangedStreak + 1).coerceAtMost(6)
                         trace.finish(ScanResult.EMPTY.name, reason = "unchanged_ocr_signature")
                         finishScan(gen, ScanResult.EMPTY)
-                        reportStatus("Same", "Nội dung chữ không đổi", isError = false)
+                        scheduleDirtyBaselineRefresh(gen)
+                        if (!isAuto) {
+                            reportStatus("Same", "Nội dung chữ không đổi", isError = false)
+                        }
                         return@addOnSuccessListener
                     }
 
+                    // Compute overlay origin offset so MediaProjection coords align pixel-for-pixel even with cutouts
+                    val overlayLoc = IntArray(2)
+                    val overlay = overlayView
+                    val offsetX = if (overlay != null) {
+                        overlay.getLocationOnScreen(overlayLoc)
+                        overlayLoc[0].toFloat()
+                    } else 0f
+                    val offsetY = if (overlay != null) overlayLoc[1].toFloat() else 0f
+
+                    val newScreenBounds = blocks.map { it.bounds }
                     trace.markTranslateStarted()
                     val results = mutableListOf<TranslatedBlock>()
                     val activeEntries = mutableListOf<ActiveOverlayBlock>()
@@ -700,6 +987,7 @@ class FloatingTranslatorService : Service() {
                     var fallbackCount = 0
                     var failedCount = 0
                     var timeoutCount = 0
+                    var usedModelUnavailable = false
                     val client = translator
 
                     fun finishIfReady() {
@@ -715,18 +1003,31 @@ class FloatingTranslatorService : Service() {
                                 )
                                 if (results.isEmpty()) {
                                     lastRenderedSignature = ""
+                                    lastBlockScreenBounds = newScreenBounds
+                                    unchangedStreak = 0
                                     overlayView?.clear()
-                                    trace.finish(ScanResult.FAILED.name, reason = "all_translations_omitted", isError = true)
-                                    finishScan(gen, ScanResult.FAILED)
-                                    reportStatus(
-                                        "Omit",
-                                        "Dịch thất bại hết (blocks=${blocks.size}, fail=$failedCount, to=$timeoutCount, fb=${translationFallbackPolicy.enabled})",
-                                        isError = true
-                                    )
+                                    if (failedCount > 0 || timeoutCount > 0) {
+                                        trace.finish(ScanResult.FAILED.name, reason = "all_translations_omitted", isError = true)
+                                        finishScan(gen, ScanResult.FAILED)
+                                        reportStatus(
+                                            "Omit",
+                                            "Dịch thất bại hết (blocks=${blocks.size}, fail=$failedCount, to=$timeoutCount, fb=${translationFallbackPolicy.enabled})",
+                                            isError = true,
+                                            showToast = !isAuto
+                                        )
+                                    } else {
+                                        // All detected blocks translated identically to source (e.g. proper names)
+                                        lastRenderedSignature = renderedSig
+                                        trace.finish(ScanResult.SUCCESS.name, reason = "all_identical_skipped")
+                                        finishScan(gen, ScanResult.SUCCESS, 0)
+                                    }
+                                    scheduleDirtyBaselineRefresh(gen)
                                 } else {
                                     lastStatusMessage = "Đã dịch ${results.size} block (fb=$fallbackCount)"
                                     trace.markRenderStarted()
-                                    lastRenderedSignature = renderedSig
+                                    lastRenderedSignature = if (usedModelUnavailable) "" else renderedSig
+                                    lastBlockScreenBounds = newScreenBounds
+                                    unchangedStreak = 0
                                     overlayView?.updateBlocks(results)
                                     trace.markRenderFinished(results.size)
                                     val applied = finishScan(gen, ScanResult.SUCCESS, results.size)
@@ -736,9 +1037,11 @@ class FloatingTranslatorService : Service() {
                                         manager.notify(NOTIFICATION_ID, buildNotification())
                                     } catch (_: Throwable) {
                                     }
-                                    if (applied && stateMachine.state == OverlayState.SHOWING) {
+                                    // When autoModeActive is true, runAutoWatchTick is the single source of truth
+                                    if (!autoModeActive && applied && stateMachine.state == OverlayState.SHOWING) {
                                         startBorderMonitor(activeEntries)
                                     }
+                                    scheduleDirtyBaselineRefresh(gen)
                                 }
                             } else {
                                 trace.finish(ScanResult.CANCELLED.name, reason = "stale_after_translate")
@@ -751,29 +1054,42 @@ class FloatingTranslatorService : Service() {
 
                     for ((index, block) in blocks.withIndex()) {
                         val boxBounds = block.bounds
-                        val rect = RectF(
+                        val screenRect = RectF(
                             boxBounds.left.toFloat(),
                             boxBounds.top.toFloat(),
                             boxBounds.right.toFloat(),
                             boxBounds.bottom.toFloat()
                         )
-                        val baseline = try {
-                            borderSampler.sample(cropped.width, cropped.height, boxBounds) { x, y ->
-                                val c = cropped.getPixel(x, y)
-                                BorderSampler.rgbToLuma(Color.red(c), Color.green(c), Color.blue(c))
+                        val overlayRect = RectF(
+                            screenRect.left - offsetX,
+                            screenRect.top - offsetY,
+                            screenRect.right - offsetX,
+                            screenRect.bottom - offsetY
+                        )
+                        val baseline = if (!autoModeActive) {
+                            try {
+                                borderSampler.sample(cropped.width, cropped.height, boxBounds) { x, y ->
+                                    val c = cropped.getPixel(x, y)
+                                    BorderSampler.rgbToLuma(Color.red(c), Color.green(c), Color.blue(c))
+                                }
+                            } catch (t: Throwable) {
+                                observability.logError("border_baseline_error", "msg=${t.message}")
+                                null
                             }
-                        } catch (t: Throwable) {
-                            observability.logError("border_baseline_error", "msg=${t.message}")
+                        } else {
                             null
                         }
                         val blockId = "b${gen}_$index"
-                        val lum = sampleLuminance(cropped, rect)
+                        val lum = sampleLuminance(cropped, screenRect)
                         val rawText = block.text
                         val cacheKey = "en|vi|mlkit|${rawText.lowercase()}"
                         val cached = translationCache[cacheKey]
 
                         fun recordBlock(translatedText: String, isFallback: Boolean = false) {
-                            val tb = TranslatedBlock(translatedText, rect, lum, isFallback = isFallback)
+                            if (!isFallback && translatedText.trim().equals(rawText, ignoreCase = true)) {
+                                return
+                            }
+                            val tb = TranslatedBlock(translatedText, overlayRect, lum, isFallback = isFallback)
                             results.add(tb)
                             if (isFallback) fallbackCount++
                             if (baseline != null) {
@@ -839,6 +1155,7 @@ class FloatingTranslatorService : Service() {
                                     }
                                 }
                         } else {
+                            usedModelUnavailable = true
                             failedCount++
                             val fallback = translationFallbackPolicy.resolveModelUnavailable(rawText)
                             if (fallback != null) {
@@ -857,7 +1174,7 @@ class FloatingTranslatorService : Service() {
                         isError = true
                     )
                     finishScan(gen, ScanResult.FAILED)
-                    reportStatus("OCR!", "Lỗi OCR: ${err.message ?: "unknown"}", isError = true)
+                    reportStatus("OCR!", "Lỗi OCR: ${err.message ?: "unknown"}", isError = true, showToast = !isAuto)
                 }
         } catch (t: Exception) {
             if (!cropped.isRecycled) cropped.recycle()
@@ -867,8 +1184,165 @@ class FloatingTranslatorService : Service() {
                 isError = true
             )
             finishScan(gen, ScanResult.FAILED)
-            reportStatus("Err", "Lỗi xử lý ảnh: ${t.message ?: t::class.java.simpleName}", isError = true)
+            reportStatus("Err", "Lỗi xử lý ảnh: ${t.message ?: t::class.java.simpleName}", isError = true, showToast = !isAuto)
         }
+    }
+
+    private fun getBubbleScreenBounds(paddingPx: Int = 0): BoxBounds? {
+        val bv = bubbleView ?: return null
+        if (bv.width == 0 || bv.height == 0) return null
+        val loc = IntArray(2)
+        bv.getLocationOnScreen(loc)
+        return BoxBounds(
+            left = loc[0] - paddingPx,
+            top = loc[1] - paddingPx,
+            right = loc[0] + bv.width + paddingPx,
+            bottom = loc[1] + bv.height + paddingPx
+        )
+    }
+
+    private fun getActiveRoiBounds(): BoxBounds? {
+        if (!debugRoiFilter.enabled) return null
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(metrics)
+        return debugRoiFilter.pixelBounds(metrics.widthPixels, metrics.heightPixels)
+    }
+
+    /**
+     * Zero-allocation 32x48 RGB thumbnail directly from CapturedFrame.buffer.
+     * Masks out the floating bubble and (when enabled) pixels outside the debug ROI.
+     */
+    private fun extractThumbnail(
+        frame: com.translator.frame.CapturedFrame,
+        bubbleBounds: BoxBounds?,
+        roiBounds: BoxBounds?
+    ): IntArray {
+        val out = IntArray(GRID_COLS * GRID_ROWS)
+        val buffer = frame.buffer
+        val width = frame.width
+        val height = frame.height
+        val rowStride = frame.rowStride
+        val pixelStride = frame.pixelStride
+        val limit = buffer.limit()
+
+        for (gy in 0 until GRID_ROWS) {
+            val y = ((gy * height + height / 2) / GRID_ROWS).coerceIn(0, height - 1)
+            val rowBase = y * rowStride
+            val gridRowBase = gy * GRID_COLS
+            for (gx in 0 until GRID_COLS) {
+                val x = ((gx * width + width / 2) / GRID_COLS).coerceIn(0, width - 1)
+                if (bubbleBounds != null &&
+                    x >= bubbleBounds.left && x <= bubbleBounds.right &&
+                    y >= bubbleBounds.top && y <= bubbleBounds.bottom
+                ) {
+                    out[gridRowBase + gx] = MASKED_PIXEL
+                    continue
+                }
+                if (roiBounds != null &&
+                    (x < roiBounds.left || x > roiBounds.right || y < roiBounds.top || y > roiBounds.bottom)
+                ) {
+                    out[gridRowBase + gx] = MASKED_PIXEL
+                    continue
+                }
+                val offset = rowBase + x * pixelStride
+                if (offset >= 0 && offset + 2 < limit) {
+                    val r = buffer.get(offset).toInt() and 0xFF
+                    val g = buffer.get(offset + 1).toInt() and 0xFF
+                    val b = buffer.get(offset + 2).toInt() and 0xFF
+                    out[gridRowBase + gx] = (r shl 16) or (g shl 8) or b
+                } else {
+                    out[gridRowBase + gx] = MASKED_PIXEL
+                }
+            }
+        }
+        return out
+    }
+
+    private fun compareThumbnails(
+        prev: IntArray,
+        curr: IntArray,
+        blockBounds: List<BoxBounds>,
+        imgWidth: Int,
+        imgHeight: Int
+    ): ThumbnailDiff {
+        var totalValid = 0
+        var totalChanged = 0
+        val rowChanged = IntArray(GRID_ROWS)
+        val rowValid = IntArray(GRID_ROWS)
+        val changedFlags = BooleanArray(GRID_COLS * GRID_ROWS)
+        val validFlags = BooleanArray(GRID_COLS * GRID_ROWS)
+
+        for (gy in 0 until GRID_ROWS) {
+            val rowBase = gy * GRID_COLS
+            for (gx in 0 until GRID_COLS) {
+                val idx = rowBase + gx
+                val p = prev[idx]
+                val c = curr[idx]
+                if (p == MASKED_PIXEL || c == MASKED_PIXEL) continue
+                validFlags[idx] = true
+                totalValid++
+                rowValid[gy]++
+
+                val dr = abs(((p shr 16) and 0xFF) - ((c shr 16) and 0xFF))
+                val dg = abs(((p shr 8) and 0xFF) - ((c shr 8) and 0xFF))
+                val db = abs((p and 0xFF) - (c and 0xFF))
+                if (dr + dg + db > CELL_DIFF_THRESHOLD) {
+                    changedFlags[idx] = true
+                    totalChanged++
+                    rowChanged[gy]++
+                }
+            }
+        }
+
+        // Catch new dialogue bubbles appearing on an otherwise static screen
+        var maxStripRatio = 0f
+        val stripHeight = 4
+        for (startRow in 0..(GRID_ROWS - stripHeight)) {
+            var sValid = 0
+            var sChanged = 0
+            for (r in startRow until startRow + stripHeight) {
+                sValid += rowValid[r]
+                sChanged += rowChanged[r]
+            }
+            if (sValid > 0) {
+                val ratio = sChanged.toFloat() / sValid
+                if (ratio > maxStripRatio) maxStripRatio = ratio
+            }
+        }
+
+        // Check block INTERIORS + expanded margin (catches dialogue changing inside white speech bubbles)
+        var blockRegionChanged = false
+        if (blockBounds.isNotEmpty() && imgWidth > 0 && imgHeight > 0) {
+            val padX = 48
+            val padY = 64
+            for (b in blockBounds) {
+                val minGx = (((b.left - padX).toFloat() / imgWidth) * GRID_COLS).toInt().coerceIn(0, GRID_COLS - 1)
+                val maxGx = (((b.right + padX).toFloat() / imgWidth) * GRID_COLS).toInt().coerceIn(0, GRID_COLS - 1)
+                val minGy = (((b.top - padY).toFloat() / imgHeight) * GRID_ROWS).toInt().coerceIn(0, GRID_ROWS - 1)
+                val maxGy = (((b.bottom + padY).toFloat() / imgHeight) * GRID_ROWS).toInt().coerceIn(0, GRID_ROWS - 1)
+
+                var rValid = 0
+                var rChanged = 0
+                for (gy in minGy..maxGy) {
+                    val rowBase = gy * GRID_COLS
+                    for (gx in minGx..maxGx) {
+                        val idx = rowBase + gx
+                        if (validFlags[idx]) {
+                            rValid++
+                            if (changedFlags[idx]) rChanged++
+                        }
+                    }
+                }
+                if (rChanged >= 2 && rValid > 0 && (rChanged.toFloat() / rValid >= 0.08f || rValid <= 6)) {
+                    blockRegionChanged = true
+                    break
+                }
+            }
+        }
+
+        val globalRatio = if (totalValid > 0) totalChanged.toFloat() / totalValid else 0f
+        return ThumbnailDiff(totalChanged, globalRatio, blockRegionChanged, maxStripRatio)
     }
 
     private fun computeQuickSignature(bmp: Bitmap): Long {
@@ -907,9 +1381,19 @@ class FloatingTranslatorService : Service() {
                 WindowManager.LayoutParams.TYPE_PHONE,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
-        )
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         windowManager.addView(overlay, params)
         overlayView = overlay
     }
@@ -1008,6 +1492,13 @@ class FloatingTranslatorService : Service() {
     }
 
     private fun onBubbleTapped() {
+        // Single tap while auto mode is active ALWAYS stops cleanly (even during background auto-rescan)
+        if (autoModeActive) {
+            stopAutoMode(clearOverlay = true)
+            resetState(ResetReason.USER_STOP)
+            renderBubbleState(OverlayState.IDLE)
+            return
+        }
         if (stateMachine.state == OverlayState.IDLE && !rotationGuard.canStartScan()) {
             if (rotationGuard.requiresRestart) {
                 notifyRestartRequired()
@@ -1024,17 +1515,23 @@ class FloatingTranslatorService : Service() {
         activeGeneration = stateMachine.generation
         when (action) {
             BubbleUiAction.START_SCAN -> {
+                autoModeActive = true
+                isAutoScanInFlight = false
+                needsInitialAutoScan = true
+                lastRenderedSignature = ""
+                lastBlockScreenBounds = emptyList()
+                dirtyBaseline = null
+                unchangedStreak = 0
                 renderBubbleState(OverlayState.SCANNING)
-                triggerSingleScan(gen)
+                triggerScan(gen, clearFirst = true, isAuto = false)
+                startAutoWatch()
             }
             BubbleUiAction.CLEAR_OVERLAY -> {
-                stopBorderMonitor()
-                lastRenderedSignature = ""
-                overlayView?.clear()
+                stopAutoMode(clearOverlay = true)
                 renderBubbleState(OverlayState.IDLE)
             }
             BubbleUiAction.NONE -> {
-                // Ignore duplicate taps while SCANNING.
+                // Ignore duplicate taps while manual SCANNING.
             }
         }
     }
@@ -1061,9 +1558,7 @@ class FloatingTranslatorService : Service() {
     private fun handleBorderSamplerError(reason: String) {
         Log.e(TAG_BORDER, "monitor_error clearing all blocks: $reason")
         observability.logError("border_sampler_error", "reason=${reason.replace(' ', '_')}")
-        stopBorderMonitor()
-        lastRenderedSignature = ""
-        overlayView?.clear()
+        stopAutoMode(clearOverlay = true)
         resetState(ResetReason.SAMPLER_ERROR)
         android.widget.Toast.makeText(
             this,
@@ -1138,17 +1633,24 @@ class FloatingTranslatorService : Service() {
                             if (remainingCount == 0) {
                                 Log.d(TAG_BORDER, "monitor_stop reason=all_blocks_invalid")
                                 stopBorderMonitor()
+                                lastSignature = 0L
                                 lastRenderedSignature = ""
+                                lastBlockScreenBounds = emptyList()
                                 overlayView?.clear()
-                                // Order per G1.3: switch to IDLE / "Dịch" FIRST, then show hint.
-                                renderBubbleState(OverlayState.IDLE)
-                                if (outcome.shouldShowRescanHint) {
-                                    showRescanHint()
+                                if (autoModeActive) {
+                                    renderBubbleState(OverlayState.SHOWING)
+                                    startAutoRescan(clearFirst = true)
+                                } else {
+                                    // Order per G1.3: switch to IDLE / "Dịch" FIRST, then show hint.
+                                    renderBubbleState(OverlayState.IDLE)
+                                    if (outcome.shouldShowRescanHint) {
+                                        showRescanHint()
+                                    }
                                 }
                                 return@post
                             } else {
                                 overlayView?.updateBlocks(activeBlocks.map { it.translated })
-                                if (outcome.shouldShowRescanHint) {
+                                if (!autoModeActive && outcome.shouldShowRescanHint) {
                                     showRescanHint()
                                 }
                             }
@@ -1237,6 +1739,9 @@ class FloatingTranslatorService : Service() {
         val enabled = debugRoiFilter.toggle(source)
         lastSignature = 0L
         lastRenderedSignature = ""
+        dirtyBaseline = null
+        lastBlockScreenBounds = emptyList()
+        unchangedStreak = 0
         refreshDebugRoiOverlay()
         val manager = getSystemService(NotificationManager::class.java)
         manager.notify(NOTIFICATION_ID, buildNotification())
@@ -1246,12 +1751,17 @@ class FloatingTranslatorService : Service() {
             "ROI Debug: TẮT (toàn màn hình)"
         }
         android.widget.Toast.makeText(this, label, android.widget.Toast.LENGTH_SHORT).show()
+        if (autoModeActive && stateMachine.state != OverlayState.SCANNING) {
+            startAutoRescan(clearFirst = true)
+        }
     }
 
     private fun toggleFallbackDebug(source: String) {
         val enabled = translationFallbackPolicy.toggle(source)
         lastSignature = 0L
         lastRenderedSignature = ""
+        dirtyBaseline = null
+        unchangedStreak = 0
         val manager = getSystemService(NotificationManager::class.java)
         manager.notify(NOTIFICATION_ID, buildNotification())
         val label = if (enabled) {
@@ -1260,6 +1770,9 @@ class FloatingTranslatorService : Service() {
             "OCR dự phòng khi dịch lỗi: TẮT"
         }
         android.widget.Toast.makeText(this, label, android.widget.Toast.LENGTH_SHORT).show()
+        if (autoModeActive && stateMachine.state != OverlayState.SCANNING) {
+            startAutoRescan(clearFirst = false)
+        }
     }
 
     private fun refreshDebugRoiOverlay() {
@@ -1272,8 +1785,12 @@ class FloatingTranslatorService : Service() {
         @Suppress("DEPRECATION")
         windowManager.defaultDisplay.getRealMetrics(metrics)
         val px = debugRoiFilter.pixelBounds(metrics.widthPixels, metrics.heightPixels)
+        val overlayLoc = IntArray(2)
+        overlay.getLocationOnScreen(overlayLoc)
+        val ox = overlayLoc[0].toFloat()
+        val oy = overlayLoc[1].toFloat()
         overlay.setDebugRoiBounds(
-            RectF(px.left.toFloat(), px.top.toFloat(), px.right.toFloat(), px.bottom.toFloat())
+            RectF(px.left.toFloat() - ox, px.top.toFloat() - oy, px.right.toFloat() - ox, px.bottom.toFloat() - oy)
         )
     }
 
@@ -1359,10 +1876,7 @@ class FloatingTranslatorService : Service() {
 
         // Section 1.6 step 1: increment generation, cancel active scans, clear blocks, state -> IDLE
         cancelResizeVerify()
-        stopBorderMonitor()
-        lastSignature = 0L
-        lastRenderedSignature = ""
-        overlayView?.clear()
+        stopAutoMode(clearOverlay = true)
         refreshDebugRoiOverlay()
         resetState(ResetReason.ROTATION)
 
@@ -1398,7 +1912,7 @@ class FloatingTranslatorService : Service() {
 
     override fun onDestroy() {
         cancelResizeVerify()
-        stopBorderMonitor()
+        stopAutoMode(clearOverlay = false)
         resetState(ResetReason.USER_STOP)
         if (screenOffReceiverRegistered) {
             try {
